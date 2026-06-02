@@ -1,0 +1,39 @@
+# nvpn-hotreload race detector 测试
+# 同主 Dockerfile，但 go build 加 -race 让 runtime 检测数据竞争。
+# 在 hot-reload 关键路径（match + SIGHUP swap）有 race 时会立刻 panic。
+
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git gcc musl-dev
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=1 go build \
+    -race \
+    -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme,with_gvisor" \
+    -o /usr/local/bin/sing-box-nvpn \
+    ./cmd/sing-box/
+
+FROM alpine:3.19
+RUN apk add --no-cache bash curl caddy coreutils
+COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY test/hotreload/configs/v1.json /etc/sb/v1.json
+COPY test/hotreload/configs/v2.json /etc/sb/v2.json
+COPY test/hotreload/configs/v3.json /etc/sb/v3.json
+COPY test/hotreload/configs/v4.json /etc/sb/v4.json
+COPY test/hotreload/configs/v5.json /etc/sb/v5.json
+COPY test/hotreload/configs/v6.json /etc/sb/v6.json
+COPY test/hotreload/configs/v7.json /etc/sb/v7.json
+COPY test/hotreload/configs/v8.json /etc/sb/v8.json
+COPY test/hotreload/configs/v9.json /etc/sb/v9.json
+COPY test/hotreload/configs/v10.json /etc/sb/v10.json
+COPY test/hotreload/Caddyfile /etc/Caddyfile
+COPY test/hotreload/run-test.sh /usr/local/bin/run-test.sh
+COPY test/hotreload/run-stress.sh /usr/local/bin/run-stress.sh
+COPY test/hotreload/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/run-test.sh /usr/local/bin/run-stress.sh /usr/local/bin/entrypoint.sh
+RUN mkdir -p /srv
+# race detector 输出到 stderr；让 sing-box log 自动包含
+# halt_on_error=0 让 race 日志写完才退出（halt_on_error=1 在第一次 race 时硬退）
+ENV GORACE="halt_on_error=0 log_path=/tmp/race"
+CMD ["/usr/local/bin/entrypoint.sh"]

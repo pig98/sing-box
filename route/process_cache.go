@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
+	"github.com/sagernet/sing/contrab/freelru"
 )
 
 type processCacheKey struct {
@@ -21,22 +22,31 @@ type processCacheEntry struct {
 	err    error
 }
 
-func (r *Router) findProcessInfoCached(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+// findProcessInfoCached 接受 cache+searcher 显式入参（由调用方先在 rulesMu.RLock 内
+// 取快照），跟 hot-reload 路径写 r.processSearcher / r.processCache 配对避免 race。
+// [nvpn-hotreload]
+func (r *Router) findProcessInfoCached(ctx context.Context, cache freelru.Cache[processCacheKey, processCacheEntry], searcher process.Searcher, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
 	key := processCacheKey{
 		Network:     network,
 		Source:      source,
 		Destination: destination,
 	}
-	if entry, ok := r.processCache.Get(key); ok {
+	if entry, ok := cache.Get(key); ok {
 		return entry.result, entry.err
 	}
-	result, err := process.FindProcessInfo(r.processSearcher, ctx, network, source, destination)
-	r.processCache.Add(key, processCacheEntry{result: result, err: err})
+	result, err := process.FindProcessInfo(searcher, ctx, network, source, destination)
+	cache.Add(key, processCacheEntry{result: result, err: err})
 	return result, err
 }
 
 func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {
-	if r.processSearcher == nil || metadata.ProcessInfo != nil || !r.isLocalSource(metadata.Source.Addr) {
+	// [nvpn-hotreload] RLock 内取 searcher+cache 快照，再到锁外用。
+	// 跟 Router.ReloadRules / SetDNSNeedFindProcess 的 Lock 写形成 happens-before。
+	r.rulesMu.RLock()
+	searcher := r.processSearcher
+	cache := r.processCache
+	r.rulesMu.RUnlock()
+	if searcher == nil || metadata.ProcessInfo != nil || !r.isLocalSource(metadata.Source.Addr) {
 		return
 	}
 	var originDestination netip.AddrPort
@@ -45,7 +55,7 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	} else if metadata.Destination.IsIP() {
 		originDestination = metadata.Destination.AddrPort()
 	}
-	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination)
+	processInfo, err := r.findProcessInfoCached(ctx, cache, searcher, metadata.Network, metadata.Source.AddrPort(), originDestination)
 	if err != nil {
 		r.logger.InfoContext(ctx, "failed to search process: ", err)
 		return

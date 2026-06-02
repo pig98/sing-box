@@ -1,0 +1,18 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "experimental": { "clash_api": { "external_controller": "127.0.0.1:9091" } },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 7890 }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" },
+    { "type": "direct", "tag": "direct-alt" }
+  ],
+  "route": {
+    "final": "direct",
+    "rules": [
+      { "process_name": ["__nvpn_never_match__"], "outbound": "block" }
+    ]
+  }
+}

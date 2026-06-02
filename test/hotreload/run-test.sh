@@ -130,7 +130,7 @@ fi
 info "[T6] 连续 SIGHUP：v2 → v1 → v2，PID 应始终是 $SB_PID"
 cp /etc/sb/v1.json $ACTIVE_CFG; kill -HUP $SB_PID; sleep 0.4
 cp /etc/sb/v2.json $ACTIVE_CFG; kill -HUP $SB_PID; sleep 0.4
-RELOAD_COUNT=$(grep -c "rules reloaded without restart" $SB_LOG || echo 0)
+RELOAD_COUNT=$(grep "rules reloaded without restart" $SB_LOG | wc -l)
 if kill -0 $SB_PID 2>/dev/null && [ "$RELOAD_COUNT" -ge 3 ]; then
     pass "T6 连续 SIGHUP：PID=$SB_PID 仍存活；热加载触发 $RELOAD_COUNT 次（≥ 3 = T4 那次 + 这里 2 次）"
 else
@@ -159,7 +159,7 @@ sleep 3
 # 旧 PID 短暂存在，然后 exec 新进程；实际上 cmd_run.go 内部循环里没 exec，
 # 是同一 process 创建新 box.New。所以 PID 不变？让我们检查日志判断）。
 # 关键看日志含 "non-route fields changed" 标记。
-if grep -q "non-route fields changed, doing stop-restart" $SB_LOG; then
+if grep -q "non-reloadable fields changed, doing stop-restart" $SB_LOG; then
     pass "T8 outbound 变化触发 stop-restart 路径（DiffOptions 工作）"
 else
     fail "T8 outbound 变化没走 stop-restart 路径"
@@ -177,6 +177,178 @@ fi
 # 找出当前 sing-box 进程（可能 PID 变了）
 NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
 info "OLD PID=$OLD_PID, NEW PID=$NEW_SB_PID"
+
+# ── T9: process_name 规则 reload（验证 B6 修复：processSearcher 按需起） ────
+
+info "[T9] 切到 v4 (含 process_name 规则)：reload 不能 panic"
+cp /etc/sb/v4.json $ACTIVE_CFG
+kill -HUP $NEW_SB_PID
+sleep 0.8
+if kill -0 $NEW_SB_PID 2>/dev/null; then
+    pass "T9 process_name reload 后 sing-box 仍存活（B6 修复：processSearcher 按需初始化未 panic）"
+    if grep -q "rules reloaded.*needFindProcess=true" $SB_LOG; then
+        pass "T9b hot-reload 日志含 needFindProcess=true（process 规则识别 + processSearcher 初始化）"
+    else
+        fail "T9b hot-reload 没识别到 process 规则（B7 未修复）"
+    fi
+else
+    fail "T9 process_name reload 后 sing-box 进程死了（B6 没修复）"
+    tail -20 $SB_LOG
+fi
+# 验证 process_name 规则不会拦截到 curl（__nvpn_never_match__ 永远不命中）
+RESULT9=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT9" = "200" ]; then
+    pass "T9c curl 不被 process 规则误拦（200 OK，process 规则未命中 curl）"
+else
+    fail "T9c curl 异常被拦：HTTP $RESULT9"
+fi
+
+# ── T10: rule_set 引用 reload（验证 B1 修复：rule.Start 拉到新 ruleSet） ───
+
+info "[T10] 切到 v5 (含 inline rule_set 引用)：rule_set 必须真生效"
+cp /etc/sb/v5.json $ACTIVE_CFG
+kill -HUP $NEW_SB_PID
+sleep 0.8
+if ! kill -0 $NEW_SB_PID 2>/dev/null; then
+    fail "T10 rule_set reload 后进程死了"
+    tail -20 $SB_LOG
+else
+    pass "T10 rule_set reload 后 sing-box 仍存活"
+fi
+# rule_set 引用 upstream.local，curl 应该被 block
+RESULT10=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT10" != "200" ]; then
+    pass "T10b rule_set 引用生效：HTTP $RESULT10 (非 200) — 说明 RuleSetItem.Start 正确拉到新 ruleSet (B1 修复)"
+else
+    fail "T10b rule_set 引用未生效：HTTP 200（B1 没修对，RuleSetItem.setList 是空的）"
+fi
+
+# 找最新 PID（中间可能没 stop-restart 因为都是纯 route 变化）
+NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+
+# ── T11: 切到 v6 (新增 dns.servers + dns 段)：dns 结构变化 → stop-restart ───
+
+info "[T11] 切到 v6 (新增 dns 段含 servers)：DNSOnlyRules=false → stop-restart"
+PRE_T11_PID=$NEW_SB_PID
+cp /etc/sb/v6.json $ACTIVE_CFG
+kill -HUP $NEW_SB_PID
+# stop-restart 需要 cancel + Close + 重建 instance + Start
+sleep 3
+NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if grep -q "non-reloadable fields changed, doing stop-restart" $SB_LOG; then
+    pass "T11 dns.servers 变化触发 stop-restart 路径（CanHotReload=false）"
+else
+    fail "T11 dns.servers 变化没走 stop-restart 路径"
+    tail -30 $SB_LOG
+fi
+# v6 重启后规则不变（仍是 v5 的 block），HTTP 走 route 仍被拦
+RESULT11=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT11" != "200" ]; then
+    pass "T11b stop-restart 后 v6 规则仍然生效（block: HTTP $RESULT11）"
+else
+    fail "T11b stop-restart 后 v6 规则未生效（仍 200）"
+fi
+
+# ── T12: 切到 v7 (仅 dns.rules 变化)：DNSOnlyRules=true → hot-reload ──────
+
+info "[T12] 切到 v7 (仅追加一条 dns.rules)：CanHotReload=true → hot-reload"
+PRE_T12_PID=$NEW_SB_PID
+PRE_T12_RELOAD_COUNT=$(grep "dns rules reloaded" $SB_LOG | wc -l)
+cp /etc/sb/v7.json $ACTIVE_CFG
+kill -HUP $NEW_SB_PID
+sleep 0.8
+POST_T12_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T12_PID" = "$POST_T12_PID" ] && kill -0 $POST_T12_PID 2>/dev/null; then
+    pass "T12 dns.rules 变化未触发 stop-restart（PID=$POST_T12_PID 不变）"
+else
+    fail "T12 dns.rules 变化错误触发了 stop-restart（PRE=$PRE_T12_PID, POST=$POST_T12_PID）"
+fi
+POST_T12_RELOAD_COUNT=$(grep "dns rules reloaded" $SB_LOG | wc -l)
+if [ "$POST_T12_RELOAD_COUNT" -gt "$PRE_T12_RELOAD_COUNT" ]; then
+    pass "T12b 日志含 'dns rules reloaded'（dns.Router.ReloadRules 已执行：$PRE_T12_RELOAD_COUNT → $POST_T12_RELOAD_COUNT）"
+else
+    fail "T12b 日志没有 'dns rules reloaded'（dns hot-reload 未触发）"
+    tail -20 $SB_LOG
+fi
+# route 规则没变，curl 仍应被 block
+RESULT12=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT12" != "200" ]; then
+    pass "T12c hot-reload 后 route 规则仍生效（block: HTTP $RESULT12）"
+else
+    fail "T12c hot-reload 后 route 规则丢失（仍 200）"
+fi
+
+# ── T13: v7 → v6 移除 dns.rules：hot-reload + log 含 'dns rules reloaded: 0' ─
+
+info "[T13] 切回 v6 (移除 dns.rules)：dns rules 减少也走 hot-reload"
+cp /etc/sb/v6.json $ACTIVE_CFG
+kill -HUP $POST_T12_PID
+sleep 0.8
+POST_T13_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T12_PID" = "$POST_T13_PID" ] && kill -0 $POST_T13_PID 2>/dev/null; then
+    pass "T13 dns rules 移除走 hot-reload（PID=$POST_T13_PID 不变）"
+else
+    fail "T13 dns rules 移除错误触发 stop-restart（PRE=$POST_T12_PID, POST=$POST_T13_PID）"
+fi
+if grep -q "dns rules reloaded: 0 rules" $SB_LOG; then
+    pass "T13b 日志含 'dns rules reloaded: 0 rules'（dns rules 清空生效）"
+else
+    fail "T13b 日志没有 'dns rules reloaded: 0 rules'"
+fi
+
+# 最终 PID 用于 cleanup
+NEW_SB_PID=$POST_T13_PID
+
+# ── T14: 切到 v8 (logical OR 跨多个 rule_set)：嵌套引用必须 reload 后仍生效 ─
+
+info "[T14] 切到 v8 (logical OR 跨 rs-blocked + rs-trusted-ip)：hot-reload + 嵌套 rule_set 引用生效"
+PRE_T14_PID=$NEW_SB_PID
+cp /etc/sb/v8.json $ACTIVE_CFG
+kill -HUP $PRE_T14_PID
+sleep 0.8
+POST_T14_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T14_PID" = "$POST_T14_PID" ] && kill -0 $POST_T14_PID 2>/dev/null; then
+    pass "T14 logical+rule_set 嵌套 reload 走 hot-reload（PID=$POST_T14_PID 不变）"
+else
+    fail "T14 logical+rule_set 嵌套 reload 错误触发 stop-restart（PRE=$PRE_T14_PID, POST=$POST_T14_PID）"
+fi
+# upstream.local 命中 rs-blocked → logical OR → block
+RESULT14=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT14" != "200" ]; then
+    pass "T14b logical OR 命中 rs-blocked → block 生效（HTTP $RESULT14）"
+else
+    fail "T14b logical OR 未命中 rs-blocked（仍 200，嵌套 rule_set 引用没生效）"
+    tail -30 $SB_LOG
+fi
+
+# ── T15: 切到 v9 (修改 rs-blocked 内容)：rule_set 内容变化要透传到 logical 规则 ─
+
+info "[T15] 切到 v9 (rs-blocked 域名换成 unused，upstream.local 不再被 block)"
+cp /etc/sb/v9.json $ACTIVE_CFG
+kill -HUP $POST_T14_PID
+sleep 0.8
+POST_T15_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T14_PID" = "$POST_T15_PID" ] && kill -0 $POST_T15_PID 2>/dev/null; then
+    pass "T15 rule_set 内容变化走 hot-reload（PID=$POST_T15_PID 不变）"
+else
+    fail "T15 rule_set 内容变化错误触发 stop-restart（PRE=$POST_T14_PID, POST=$POST_T15_PID）"
+fi
+# upstream.local 不再命中 rs-blocked；rs-trusted-ip 是 192.0.2.0/24 也不匹配 127.0.0.1 → final=direct
+RESULT15=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT15" = "200" ]; then
+    pass "T15b rule_set 内容变化生效：upstream.local 不再被 block（HTTP 200）"
+else
+    fail "T15b rule_set 内容变化未生效：HTTP $RESULT15（期望 200，旧 rs-blocked 还在生效）"
+    tail -30 $SB_LOG
+fi
+
+NEW_SB_PID=$POST_T15_PID
 
 # ── cleanup ────────────────────────────────────────────────────────────────
 

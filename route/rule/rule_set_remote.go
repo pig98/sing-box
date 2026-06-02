@@ -313,7 +313,10 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPSta
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.rules = nil
+	// [nvpn-hotreload] DO NOT 写 s.rules = nil — 同 LocalRuleSet.Close。
+	// hot-reload Phase 6 Close 旧 ruleSet 时，仍可能有 in-flight matcher 跑 OLD 规则
+	// 引用此 ruleSet 的 setList；nil rules 会让它们 race。我们的策略是 cancel ctx 让
+	// 后台 loopUpdate goroutine 退出，rules 留给 GC 跟 LocalRuleSet 一样回收。
 	s.cancel()
 	if s.updateTicker != nil {
 		s.updateTicker.Stop()
@@ -330,8 +333,12 @@ func (s *RemoteRuleSet) matchStates(metadata *adapter.InboundContext) ruleMatchS
 }
 
 func (s *RemoteRuleSet) matchStatesWithBase(metadata *adapter.InboundContext, base ruleMatchState) ruleMatchStateSet {
+	// [nvpn-hotreload] RLock 防止跟 rule-set 后台 update 写 s.rules 形成 race
+	s.access.RLock()
+	rules := s.rules
+	s.access.RUnlock()
 	var stateSet ruleMatchStateSet
-	for _, rule := range s.rules {
+	for _, rule := range rules {
 		nestedMetadata := *metadata
 		nestedMetadata.ResetRuleMatchCache()
 		stateSet = stateSet.merge(matchHeadlessRuleStatesWithBase(rule, &nestedMetadata, base))

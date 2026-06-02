@@ -32,6 +32,10 @@ type NetworkManager interface {
 	WIFIState() WIFIState
 	UpdateWIFIState()
 	ResetNetwork()
+	// SetRouteNeedWIFIState/SetDNSNeedWIFIState 让 route/dns hot-reload 时回填本侧
+	// WIFI 规则贡献，NetworkManager 据此 lazy-init wifiMonitor。[nvpn-hotreload]
+	SetRouteNeedWIFIState(needWIFIState bool)
+	SetDNSNeedWIFIState(needWIFIState bool)
 }
 
 type NetworkOptions struct {

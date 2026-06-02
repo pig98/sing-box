@@ -21,6 +21,8 @@ type DNSRouter interface {
 	ClearCache()
 	LookupReverseMapping(ip netip.Addr) (string, bool)
 	ResetNetwork()
+	// ReloadRules 热加载 dns.rules，不重启 instance、不影响已建立连接 [nvpn-hotreload]
+	ReloadRules(ctx context.Context, newRules []option.DNSRule) error
 }
 
 type DNSClient interface {

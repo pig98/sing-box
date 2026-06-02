@@ -52,6 +52,9 @@ type NetworkManager struct {
 	inbound                adapter.InboundManager
 	outbound               adapter.OutboundManager
 	needWIFIState          bool
+	needWIFIStateFromRoute bool // [nvpn-hotreload] route 规则 + ruleSets 的 WIFI 贡献
+	needWIFIStateFromDNS   bool // [nvpn-hotreload] DNS 规则的 WIFI 贡献
+	wifiMonitorMu          sync.Mutex // [nvpn-hotreload] 保护 needWIFIState* / wifiMonitor 的 hot-reload 改动
 	wifiMonitor            settings.WIFIMonitor
 	wifiState              adapter.WIFIState
 	wifiStateMutex         sync.RWMutex
@@ -94,7 +97,9 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 		endpoint:          service.FromContext[adapter.EndpointManager](ctx),
 		inbound:           service.FromContext[adapter.InboundManager](ctx),
 		outbound:          service.FromContext[adapter.OutboundManager](ctx),
-		needWIFIState:     hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+		needWIFIState:          hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+		needWIFIStateFromRoute: hasRule(options.Rules, isWIFIRule),
+		needWIFIStateFromDNS:   hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
 	}
 	if options.DefaultNetworkStrategy != nil {
 		if options.DefaultInterface != "" {
@@ -189,6 +194,11 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			}
 		}
 	case adapter.StartStatePostStart:
+		// [nvpn-hotreload] 取 wifiMonitorMu 写 wifiMonitor，跟 hot-reload 路径
+		// ensureWIFIMonitorLocked / UpdateWIFIState 的 Lock 配对。
+		// r.started 不在锁内写：上游 sing-box 历史上没保护它，line 581 也是无锁读；
+		// 多加一层锁不解决问题反而引入新锁顺序耦合，留给后续单独 PR 处理。
+		r.wifiMonitorMu.Lock()
 		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
 			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
 			if err != nil {
@@ -203,6 +213,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 				}
 			}
 		}
+		r.wifiMonitorMu.Unlock()
 		r.started = true
 	}
 	return nil
@@ -212,6 +223,8 @@ func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
 	for _, ruleSet := range ruleSets {
 		metadata := ruleSet.Metadata()
 		if metadata.ContainsWIFIRule {
+			// [nvpn-hotreload] route 端贡献（含 ruleSets）
+			r.needWIFIStateFromRoute = true
 			r.needWIFIState = true
 			break
 		}
@@ -249,9 +262,14 @@ func (r *NetworkManager) Close() error {
 		})
 		monitor.Finish()
 	}
-	if r.wifiMonitor != nil {
+	// [nvpn-hotreload] 防御性 RLock 快照：Close 调用时理论上无 hot-reload 在飞，
+	// 但 hot-reload 引入了 wifiMonitor 的 lazy-init 写路径，保持锁纪律一致。
+	r.wifiMonitorMu.Lock()
+	wifiMonitor := r.wifiMonitor
+	r.wifiMonitorMu.Unlock()
+	if wifiMonitor != nil {
 		monitor.Start("close WIFI monitor")
-		err = E.Append(err, r.wifiMonitor.Close(), func(err error) error {
+		err = E.Append(err, wifiMonitor.Close(), func(err error) error {
 			return E.Cause(err, "close WIFI monitor")
 		})
 		monitor.Finish()
@@ -414,7 +432,61 @@ func (r *NetworkManager) PackageManager() tun.PackageManager {
 }
 
 func (r *NetworkManager) NeedWIFIState() bool {
+	// [nvpn-hotreload] hot-reload 路径会改 needWIFIState，跟 SetRouteNeedWIFIState
+	// / SetDNSNeedWIFIState 的 Lock 配对
+	r.wifiMonitorMu.Lock()
+	defer r.wifiMonitorMu.Unlock()
 	return r.needWIFIState
+}
+
+// SetRouteNeedWIFIState 由 route.Router.ReloadRules 调用，更新 route 端 WIFI 贡献。
+// [nvpn-hotreload]
+func (r *NetworkManager) SetRouteNeedWIFIState(needWIFIState bool) {
+	r.wifiMonitorMu.Lock()
+	defer r.wifiMonitorMu.Unlock()
+	if r.needWIFIStateFromRoute == needWIFIState {
+		return // no-op
+	}
+	r.needWIFIStateFromRoute = needWIFIState
+	r.needWIFIState = needWIFIState || r.needWIFIStateFromDNS
+	r.ensureWIFIMonitorLocked()
+}
+
+// SetDNSNeedWIFIState 由 dns.Router.ReloadRules 调用，更新 DNS 端 WIFI 贡献。
+// [nvpn-hotreload]
+func (r *NetworkManager) SetDNSNeedWIFIState(needWIFIState bool) {
+	r.wifiMonitorMu.Lock()
+	defer r.wifiMonitorMu.Unlock()
+	if r.needWIFIStateFromDNS == needWIFIState {
+		return // no-op
+	}
+	r.needWIFIStateFromDNS = needWIFIState
+	r.needWIFIState = needWIFIState || r.needWIFIStateFromRoute
+	r.ensureWIFIMonitorLocked()
+}
+
+// ensureWIFIMonitorLocked 调用方必须已经持有 r.wifiMonitorMu。
+// hot-reload 触发：cmd_run.go 的 SIGHUP 路径只在 Box.Start 完成后才能跑到这里，
+// 所以无需检查 r.started（避免跟 line 581 的无锁 r.started 读形成 race）。
+// 一旦 wifiMonitor 启动不再关闭。[nvpn-hotreload]
+func (r *NetworkManager) ensureWIFIMonitorLocked() {
+	if !r.needWIFIState || r.wifiMonitor != nil {
+		return
+	}
+	if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
+		return
+	}
+	wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
+	if err != nil {
+		if err != os.ErrInvalid {
+			r.logger.Warn(E.Cause(err, "[hotreload] create WIFI monitor"))
+		}
+		return
+	}
+	r.wifiMonitor = wifiMonitor
+	if err := r.wifiMonitor.Start(); err != nil {
+		r.logger.Warn(E.Cause(err, "[hotreload] start WIFI monitor"))
+	}
 }
 
 func (r *NetworkManager) WIFIState() adapter.WIFIState {
@@ -440,9 +512,14 @@ func (r *NetworkManager) onWIFIStateChanged(state adapter.WIFIState) {
 }
 
 func (r *NetworkManager) UpdateWIFIState() {
+	// [nvpn-hotreload] 锁内取 wifiMonitor 快照。hot-reload 引入了 lazy-init 写路径
+	// （ensureWIFIMonitorLocked），跟此处的读形成 race；snapshot 之后锁外再用。
+	r.wifiMonitorMu.Lock()
+	monitor := r.wifiMonitor
+	r.wifiMonitorMu.Unlock()
 	var state adapter.WIFIState
-	if r.wifiMonitor != nil {
-		state = r.wifiMonitor.ReadWIFIState()
+	if monitor != nil {
+		state = monitor.ReadWIFIState()
 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
 		state = r.platformInterface.ReadWIFIState()
 	} else {

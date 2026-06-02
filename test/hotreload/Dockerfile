@@ -39,6 +39,13 @@ COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
 COPY test/hotreload/configs/v1.json /etc/sb/v1.json
 COPY test/hotreload/configs/v2.json /etc/sb/v2.json
 COPY test/hotreload/configs/v3.json /etc/sb/v3.json
+COPY test/hotreload/configs/v4.json /etc/sb/v4.json
+COPY test/hotreload/configs/v5.json /etc/sb/v5.json
+COPY test/hotreload/configs/v6.json /etc/sb/v6.json
+COPY test/hotreload/configs/v7.json /etc/sb/v7.json
+COPY test/hotreload/configs/v8.json /etc/sb/v8.json
+COPY test/hotreload/configs/v9.json /etc/sb/v9.json
+COPY test/hotreload/configs/v10.json /etc/sb/v10.json
 COPY test/hotreload/Caddyfile /etc/Caddyfile
 COPY test/hotreload/run-test.sh /usr/local/bin/run-test.sh
 RUN chmod +x /usr/local/bin/run-test.sh

@@ -544,6 +544,11 @@ func (s *Box) Router() adapter.Router {
 	return s.router
 }
 
+// DNSRouter 返回 DNS Router，用于 hot-reload 调 ReloadRules [nvpn-hotreload]
+func (s *Box) DNSRouter() adapter.DNSRouter {
+	return s.dnsRouter
+}
+
 func (s *Box) Inbound() adapter.InboundManager {
 	return s.inbound
 }

@@ -185,10 +185,12 @@ func run() error {
 		for {
 			osSignal := <-osSignals
 			if osSignal == syscall.SIGHUP {
-				if err = check(); err != nil {
-					log.Error(E.Cause(err, "reload service"))
-					continue
-				}
+				// [nvpn-hotreload] 注意：不再调用 check() —— check 内部创建临时 box.New
+				// 会覆盖 service registry 里 Router 的注册（用临时 router_check 取代
+				// router_main），check.Close 之后 registry 仍指向 dead router，导致
+				// ReloadRules 内部 NewRule 通过 service.FromContext[Router] 拿到错误对象。
+				// ReloadRules 自己会 parse 新 rules + 失败 fallback 到 stop-restart，
+				// 等同于 check 的校验语义。
 				newOptions, rErr := readConfigAndMerge()
 				if rErr != nil {
 					log.Error(E.Cause(rErr, "read config on SIGHUP"))
@@ -204,9 +206,11 @@ func run() error {
 					continue
 				}
 
-				// 仅 route 变化：尝试热加载；失败 fallback 到 stop-restart
-				if changes.OnlyRouteChanged() && newOptions.Route != nil {
-					hotErr := instance.Router().ReloadRules(globalCtx, newOptions.Route.Rules, newOptions.Route.RuleSet)
+				// 可热加载：route.rules / route.rule_set / dns.rules 任一字段单独变
+				// 或同时变，均走 ReloadRules。其它字段（含 route.final / dns.final）
+				// 变化降级 stop-restart。
+				if changes.CanHotReload() {
+					hotErr := hotReload(instance, newOptions, changes)
 					if hotErr == nil {
 						currentOptions = newOptions
 						log.Info("[hotreload] SIGHUP: rules reloaded without restart")
@@ -215,8 +219,8 @@ func run() error {
 					log.Warn(E.Cause(hotErr, "[hotreload] hot reload failed, falling back to stop-restart"))
 					// 不 continue，下面 cancel() + Close() 走 stop-restart
 				} else {
-					// 非 route 字段变化（inbound/outbound/log/...）：直接 stop-restart
-					log.Info("[hotreload] SIGHUP: non-route fields changed, doing stop-restart")
+					// 非 rules 字段变化（inbound/outbound/log/dns servers/...）：直接 stop-restart
+					log.Info("[hotreload] SIGHUP: non-reloadable fields changed, doing stop-restart")
 				}
 			}
 			cancel()
@@ -243,4 +247,38 @@ func closeMonitor(ctx context.Context) {
 	default:
 	}
 	log.Fatal("sing-box did not close!")
+}
+
+// hotReload 按 changes 调用 route / dns Router 的 ReloadRules。
+// [nvpn-hotreload]
+//
+// 顺序：route 先于 dns。因为 dns.rules 可能引用 rule_set，而 rule_set 由 route.Router
+// 持有 —— route 先 swap，dns 再 swap 时 RuleSetItem.Start 才能拿到新 rule_set。
+//
+// 失败语义：
+//   - route reload 失败 → 整个失败，route 已 rollback；调用方 fallback stop-restart。
+//   - dns reload 失败 → 整个失败，但 route 已经 swap 成功；同样 fallback stop-restart，
+//     stop-restart 会重新读 config 重建一切，所以中间状态不可见。
+func hotReload(instance *box.Box, newOpts option.Options, changes option.OptionsChanges) error {
+	if changes.Route {
+		var rules []option.Rule
+		var ruleSets []option.RuleSet
+		if newOpts.Route != nil {
+			rules = newOpts.Route.Rules
+			ruleSets = newOpts.Route.RuleSet
+		}
+		if err := instance.Router().ReloadRules(globalCtx, rules, ruleSets); err != nil {
+			return E.Cause(err, "reload route rules")
+		}
+	}
+	if changes.DNS {
+		var dnsRules []option.DNSRule
+		if newOpts.DNS != nil {
+			dnsRules = newOpts.DNS.Rules
+		}
+		if err := instance.DNSRouter().ReloadRules(globalCtx, dnsRules); err != nil {
+			return E.Cause(err, "reload dns rules")
+		}
+	}
+	return nil
 }

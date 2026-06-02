@@ -197,7 +197,12 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
-	s.rules = nil
+	// [nvpn-hotreload] DO NOT 写 s.rules = nil。原版在 Close 不加锁地写 rules，
+	// 跟 matchStatesWithBase 读 rules 形成 race。我们的策略是保持 rules 不动，
+	// 让仍在 in-flight 的 matcher 拿到 valid slice 跑完；LocalRuleSet 引用一旦从
+	// router.ruleSetMap 摘除，所有 matcher 退出后 GC 会自然回收。watcher 是真正
+	// 的外部资源，必须关闭。route.Router.ReloadRules Phase 6 依赖此契约——若在此
+	// 重新 nil rules，会让 hot-reload 期间 OLD 规则的 matcher 触发 nil-deref / race。
 	return common.Close(common.PtrOrNil(s.watcher))
 }
 
@@ -210,8 +215,13 @@ func (s *LocalRuleSet) matchStates(metadata *adapter.InboundContext) ruleMatchSt
 }
 
 func (s *LocalRuleSet) matchStatesWithBase(metadata *adapter.InboundContext, base ruleMatchState) ruleMatchStateSet {
+	// [nvpn-hotreload] RLock 防止跟 reloadRules 写 s.rules 形成 race；
+	// 取 slice header 后立即释放，rules 元素本身不可变。
+	s.access.RLock()
+	rules := s.rules
+	s.access.RUnlock()
 	var stateSet ruleMatchStateSet
-	for _, rule := range s.rules {
+	for _, rule := range rules {
 		nestedMetadata := *metadata
 		nestedMetadata.ResetRuleMatchCache()
 		stateSet = stateSet.merge(matchHeadlessRuleStatesWithBase(rule, &nestedMetadata, base))

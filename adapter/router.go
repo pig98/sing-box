@@ -32,6 +32,9 @@ type Router interface {
 	// [nvpn-hotreload] 热加载 route.rules + route.rule_set，不重启 instance、不影响已建立连接。
 	// 详见 route/router.go ReloadRules。
 	ReloadRules(ctx context.Context, rules []option.Rule, ruleSets []option.RuleSet) error
+	// SetDNSNeedFindProcess 让 dns.Router 在 hot-reload 后回填「DNS 规则是否需要 process 查询」给
+	// route Router，使得新增 DNS process 规则也能 lazy-init processSearcher。[nvpn-hotreload]
+	SetDNSNeedFindProcess(needFindProcess bool)
 }
 
 type ConnectionTracker interface {

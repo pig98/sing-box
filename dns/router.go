@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -34,6 +35,7 @@ type Router struct {
 	transport             adapter.DNSTransportManager
 	outbound              adapter.OutboundManager
 	client                adapter.DNSClient
+	rulesMu               sync.RWMutex // [nvpn-hotreload] 保护 rules，给 ReloadRules 用
 	rules                 []adapter.DNSRule
 	defaultDomainStrategy C.DomainStrategy
 	dnsReverseMapping     freelru.Cache[netip.Addr, string]
@@ -122,12 +124,16 @@ func (r *Router) matchDNS(ctx context.Context, allowFakeIP bool, ruleIndex int, 
 	if metadata == nil {
 		panic("no context")
 	}
+	// [nvpn-hotreload] snapshot rules，match 期间不持锁；ReloadRules swap 不影响正在 match
+	r.rulesMu.RLock()
+	rulesSnapshot := r.rules
+	r.rulesMu.RUnlock()
 	var currentRuleIndex int
 	if ruleIndex != -1 {
 		currentRuleIndex = ruleIndex + 1
 	}
-	for ; currentRuleIndex < len(r.rules); currentRuleIndex++ {
-		currentRule := r.rules[currentRuleIndex]
+	for ; currentRuleIndex < len(rulesSnapshot); currentRuleIndex++ {
+		currentRule := rulesSnapshot[currentRuleIndex]
 		if currentRule.WithAddressLimit() && !isAddressQuery {
 			continue
 		}
@@ -457,4 +463,100 @@ func (r *Router) ResetNetwork() {
 	for _, transport := range r.transport.Transports() {
 		transport.Reset()
 	}
+}
+
+// ReloadRules 热加载 dns.rules，不重启 instance、不影响已建立连接。
+// [nvpn-hotreload]
+//
+// 流程：
+//  1. 锁外 parse + Start 新 rules（Start 内 RuleSetItem.Start 调 route.Router.RuleSet
+//     拿当前 rule_set；如果走完整 SIGHUP，route.ReloadRules 已先于 dns.ReloadRules 完成 swap）
+//  2. 短暂 Lock + swap r.rules。Unlock
+//  3. 锁外 Close 旧 rules
+//
+// 与 route.Router.ReloadRules 不同：DNS Router 不持有 ruleSets，rule_set 引用走 route.Router。
+func (r *Router) ReloadRules(ctx context.Context, newRules []option.DNSRule) error {
+	rules := make([]adapter.DNSRule, 0, len(newRules))
+	for i, opts := range newRules {
+		rule, err := R.NewDNSRule(r.ctx, r.logger, opts, true)
+		if err != nil {
+			for _, rl := range rules {
+				_ = rl.Close()
+			}
+			return E.Cause(err, "parse dns rule[", i, "]")
+		}
+		if err := rule.Start(); err != nil {
+			_ = rule.Close()
+			for _, rl := range rules {
+				_ = rl.Close()
+			}
+			return E.Cause(err, "start dns rule[", i, "]")
+		}
+		rules = append(rules, rule)
+	}
+
+	r.rulesMu.Lock()
+	oldRules := r.rules
+	r.rules = rules
+	r.rulesMu.Unlock()
+
+	for _, rl := range oldRules {
+		_ = rl.Close()
+	}
+
+	// [nvpn-hotreload] 告诉 route.Router DNS 端 needFindProcess 贡献的最新值，
+	// 让它 lazy-init processSearcher（新增 DNS process 规则也要能命中 process 信息）
+	routeRouter := service.FromContext[adapter.Router](r.ctx)
+	if routeRouter != nil {
+		routeRouter.SetDNSNeedFindProcess(hasProcessDNSRule(newRules))
+	}
+	// [nvpn-hotreload] 同上，把 DNS 端 needWIFIState 贡献推给 NetworkManager。
+	networkManager := service.FromContext[adapter.NetworkManager](r.ctx)
+	if networkManager != nil {
+		networkManager.SetDNSNeedWIFIState(hasWIFIDNSRule(newRules))
+	}
+
+	r.logger.Info("[hotreload] dns rules reloaded: ", len(rules), " rules")
+	return nil
+}
+
+// hasProcessDNSRule 检查 DNS 规则列表是否含 process 类规则（递归 logical 规则）。
+// 跟 route/rule_conds.go 的 hasDNSRule(rules, isProcessDNSRule) 等价；
+// 在 dns 包重复一份避免循环依赖。[nvpn-hotreload]
+func hasProcessDNSRule(rules []option.DNSRule) bool {
+	for _, rule := range rules {
+		switch rule.Type {
+		case C.RuleTypeDefault:
+			if isProcessDNSRuleOptions(rule.DefaultOptions) {
+				return true
+			}
+		case C.RuleTypeLogical:
+			if hasProcessDNSRule(rule.LogicalOptions.Rules) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isProcessDNSRuleOptions(rule option.DefaultDNSRule) bool {
+	return len(rule.ProcessName) > 0 || len(rule.ProcessPath) > 0 || len(rule.ProcessPathRegex) > 0 ||
+		len(rule.PackageName) > 0 || len(rule.User) > 0 || len(rule.UserID) > 0
+}
+
+// hasWIFIDNSRule 同 hasProcessDNSRule，但检查 wifi_ssid / wifi_bssid。[nvpn-hotreload]
+func hasWIFIDNSRule(rules []option.DNSRule) bool {
+	for _, rule := range rules {
+		switch rule.Type {
+		case C.RuleTypeDefault:
+			if len(rule.DefaultOptions.WIFISSID) > 0 || len(rule.DefaultOptions.WIFIBSSID) > 0 {
+				return true
+			}
+		case C.RuleTypeLogical:
+			if hasWIFIDNSRule(rule.LogicalOptions.Rules) {
+				return true
+			}
+		}
+	}
+	return false
 }

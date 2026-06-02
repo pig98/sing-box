@@ -3,15 +3,18 @@ package option
 // [nvpn-hotreload] DiffOptions：识别两份 Options 之间的字段变化，让
 // SIGHUP 路径据此判断是否能走「热加载」。
 //
-// 凡是 route / dns 之外的字段（inbound / outbound / log / experimental 等）变化，
-// 都必须降级到 stop-restart —— 它们涉及 listener / outbound 配置 / 实验性功能，
-// 没法只更新 router state 来吸收。
+// 凡是 route / dns 之外的字段（log / experimental 等）变化，
+// 都必须降级到 stop-restart —— 它们涉及子系统重启，没法只更新 router state 来吸收。
 //
 // route / dns 内部细分：
 //   - route.Rules / route.RuleSet 可走 route.Router.ReloadRules
 //   - dns.Rules 可走 dns.Router.ReloadRules
 //   - 其它 route/dns 字段（auto_detect_interface / default_interface / servers /
 //     reverse_mapping / cache 配置 / **final** 等）必须走 stop-restart
+//
+// inbound / outbound / endpoint：按 tag 做 add/remove/modify 级别的 diff。
+// 三个 manager 上游已有 Create(tag, type, options) / Remove(tag)，clash-api 用同样接口。
+// hot-reload 调度顺序：先 add 新 → swap rules → remove 旧 → modify 现有。
 //
 // 注意 final 不可热加载：route.final 在 box.New 时被 outbound.NewManager 缓存为
 // defaultTag；dns.final 同理被 dns.NewTransportManager 缓存。ReloadRules 不能改这
@@ -20,21 +23,94 @@ package option
 
 import "reflect"
 
+// ResourceChange[T] 记录一份 by-tag 资源列表（inbound / outbound / endpoint）
+// 在 hot-reload 之间的增量。Added/Removed/Modified 按 tag 标识。Modified 用
+// ResourceModification[T] 保留 Old/New 两份原始 options，让调用方据此识别
+// 「能否走 sub-resource 级别热更新」（比如 wg endpoint 仅 peer 变 → UpdatePeers
+// 而非整个 endpoint 替换）。
+// [nvpn-hotreload]
+type ResourceChange[T any] struct {
+	Added    []T
+	Removed  []string
+	Modified []ResourceModification[T]
+}
+
+// ResourceModification[T] 单个被修改资源的 Old/New 对。[nvpn-hotreload]
+type ResourceModification[T any] struct {
+	Old T
+	New T
+}
+
+// NonEmpty 返回是否有任何实际增量。
+func (c ResourceChange[T]) NonEmpty() bool {
+	return len(c.Added) > 0 || len(c.Removed) > 0 || len(c.Modified) > 0
+}
+
+// diffByTag 通用 by-tag diff。getTag 从 T 拿 tag（Inbound.Tag / Outbound.Tag / Endpoint.Tag）。
+// Added 按 new 顺序、Modified 按 new 顺序、Removed 按 old 顺序 —— 保留依赖前序。
+func diffByTag[T any](old, new []T, getTag func(T) string) ResourceChange[T] {
+	oldMap := make(map[string]T, len(old))
+	for _, item := range old {
+		oldMap[getTag(item)] = item
+	}
+	newMap := make(map[string]T, len(new))
+	for _, item := range new {
+		newMap[getTag(item)] = item
+	}
+	var result ResourceChange[T]
+	for _, newItem := range new {
+		tag := getTag(newItem)
+		if oldItem, exists := oldMap[tag]; !exists {
+			result.Added = append(result.Added, newItem)
+		} else if !reflect.DeepEqual(oldItem, newItem) {
+			result.Modified = append(result.Modified, ResourceModification[T]{
+				Old: oldItem,
+				New: newItem,
+			})
+		}
+	}
+	for _, oldItem := range old {
+		tag := getTag(oldItem)
+		if _, exists := newMap[tag]; !exists {
+			result.Removed = append(result.Removed, tag)
+		}
+	}
+	return result
+}
+
+// DiffInbounds 计算 inbound 列表的 by-tag 增量。[nvpn-hotreload]
+func DiffInbounds(old, new []Inbound) ResourceChange[Inbound] {
+	return diffByTag(old, new, func(o Inbound) string { return o.Tag })
+}
+
+// DiffOutbounds 同上，针对 outbound。[nvpn-hotreload]
+func DiffOutbounds(old, new []Outbound) ResourceChange[Outbound] {
+	return diffByTag(old, new, func(o Outbound) string { return o.Tag })
+}
+
+// DiffEndpoints 同上，针对 endpoint。[nvpn-hotreload]
+func DiffEndpoints(old, new []Endpoint) ResourceChange[Endpoint] {
+	return diffByTag(old, new, func(o Endpoint) string { return o.Tag })
+}
+
 // OptionsChanges 记录两份 Options 间哪些 top-level 字段变了
 type OptionsChanges struct {
-	Log            bool
-	DNS            bool // dns 任意字段变化
-	DNSOnlyRules   bool // dns 变化仅限 rules（可热加载）
-	NTP            bool
-	Certificate    bool
-	Endpoints      bool
-	Inbounds       bool
-	Outbounds      bool
-	Route          bool // route 任意字段变化
-	RouteOnlyRules bool // route 变化仅限 rules / rule_set（可热加载）
-	Services       bool
-	Experimental   bool
-	Schema         bool
+	Log             bool
+	DNS             bool // dns 任意字段变化
+	DNSOnlyRules    bool // dns 变化仅限 rules
+	NTP             bool
+	Certificate     bool
+	Endpoints       bool                     // endpoint 切片任意变化（含顺序）
+	EndpointsChange ResourceChange[Endpoint] // [nvpn-hotreload] by-tag 增量
+	Inbounds        bool
+	InboundsChange  ResourceChange[Inbound] // [nvpn-hotreload]
+	Outbounds       bool
+	OutboundsChange ResourceChange[Outbound] // [nvpn-hotreload]
+	Route           bool                     // route 任意字段变化
+	RouteOnlyRules  bool                     // route 变化仅限 rules / rule_set
+	Services        bool
+	Experimental    bool
+	Schema          bool
 }
 
 // DiffOptions 计算 OptionsChanges。RawMessage 字段被忽略（它是输入侧原始 JSON，
@@ -58,6 +134,15 @@ func DiffOptions(a, b Options) OptionsChanges {
 	}
 	if c.DNS {
 		c.DNSOnlyRules = dnsOnlyRulesChanged(a.DNS, b.DNS)
+	}
+	if c.Inbounds {
+		c.InboundsChange = DiffInbounds(a.Inbounds, b.Inbounds)
+	}
+	if c.Outbounds {
+		c.OutboundsChange = DiffOutbounds(a.Outbounds, b.Outbounds)
+	}
+	if c.Endpoints {
+		c.EndpointsChange = DiffEndpoints(a.Endpoints, b.Endpoints)
 	}
 	return c
 }
@@ -102,19 +187,16 @@ func (c OptionsChanges) OnlyRouteChanged() bool {
 		!c.Services && !c.Experimental && !c.Schema
 }
 
-// CanHotReload 判定是否可以走 ReloadRules 路径：
-//   - 其它 top-level 字段（log / ntp / inbound / outbound / endpoints / services /
-//     experimental / certificate / schema）均无变化
-//   - 至少 route 或 dns 有变化
-//   - 若 route 变化，限于 rules / rule_set（final 不可热加载）
-//   - 若 dns 变化，限于 rules（final 不可热加载）
+// CanHotReload 判定是否可以走 ReloadRules + Resource hot-swap 路径：
+//   - 不可热加载字段（log / ntp / cert / services / experimental / schema）均未变
+//   - 若 route 变化必须 RouteOnlyRules=true（仅 rules/rule_set 变）
+//   - 若 dns 变化必须 DNSOnlyRules=true（仅 rules 变）
+//   - inbound / outbound / endpoint 变化必须是 by-tag add/remove/modify（不是顺序变）
+//   - 至少有一项实际变化
+//
+// [nvpn-hotreload]
 func (c OptionsChanges) CanHotReload() bool {
-	if c.Log || c.NTP || c.Certificate ||
-		c.Endpoints || c.Inbounds || c.Outbounds ||
-		c.Services || c.Experimental || c.Schema {
-		return false
-	}
-	if !c.Route && !c.DNS {
+	if c.Log || c.NTP || c.Certificate || c.Services || c.Experimental || c.Schema {
 		return false
 	}
 	if c.Route && !c.RouteOnlyRules {
@@ -123,12 +205,37 @@ func (c OptionsChanges) CanHotReload() bool {
 	if c.DNS && !c.DNSOnlyRules {
 		return false
 	}
-	return true
+	// inbound/outbound/endpoint：DeepEqual 失败但 by-tag diff 为空（仅顺序变）→
+	// 没有真实变化，不需要 hot-reload；如果还有别的变化（route/dns），让那边决定。
+	hasResourceChange := c.InboundsChange.NonEmpty() ||
+		c.OutboundsChange.NonEmpty() ||
+		c.EndpointsChange.NonEmpty()
+	// 若 inbound/outbound/endpoint 是「真的变了但 by-tag diff 空」（不可能：DeepEqual
+	// 失败 → at least 顺序或内容变了。顺序变 by-tag 是 empty，但 hot-reload 还是要
+	// "什么都不做"。所以 hasResourceChange 才是真有事干的标志）。
+	hasChange := (c.Route && c.RouteOnlyRules) || (c.DNS && c.DNSOnlyRules) || hasResourceChange
+	return hasChange
 }
 
 // Nothing 返回是否完全没变化。SIGHUP 时如果两份完全一样，跳过任何操作。
+// inbound/outbound/endpoint 的「仅顺序变」（DeepEqual 失败但 by-tag diff 空）也算 Nothing
+// —— 顺序在 sing-box 里通常无语义（除非用户依赖 outbounds[0] 自动作为默认 outbound，
+// 但那种情况下应该用 route.final 显式指定）。
 func (c OptionsChanges) Nothing() bool {
-	return !c.Log && !c.DNS && !c.NTP && !c.Certificate &&
-		!c.Endpoints && !c.Inbounds && !c.Outbounds && !c.Route &&
-		!c.Services && !c.Experimental && !c.Schema
+	if c.Log || c.NTP || c.Certificate ||
+		c.Services || c.Experimental || c.Schema ||
+		c.Route || c.DNS {
+		return false
+	}
+	// inbound/outbound/endpoint：只有 by-tag diff 非空才算实质变化
+	if c.Inbounds && c.InboundsChange.NonEmpty() {
+		return false
+	}
+	if c.Outbounds && c.OutboundsChange.NonEmpty() {
+		return false
+	}
+	if c.Endpoints && c.EndpointsChange.NonEmpty() {
+		return false
+	}
+	return true
 }

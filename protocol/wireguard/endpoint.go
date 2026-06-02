@@ -285,3 +285,24 @@ func (w *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, rou
 	}
 	return w.endpoint.NewDirectRouteConnection(metadata, routeContext, timeout)
 }
+
+// UpdatePeers 让 hot-reload 路径在 wg endpoint 仅 Peers 字段变化时调用，
+// 不重启 tunnel 替换 peer 列表。受 transport/wireguard.Endpoint.UpdatePeers 的
+// allowed_ips union 约束 —— union 不等会返回 error，调用方需 fallback 整个
+// endpoint recreate。[nvpn-hotreload]
+func (w *Endpoint) UpdatePeers(newPeers []option.WireGuardPeer) error {
+	if !w.started.Load() {
+		return E.New("WireGuard is not ready yet")
+	}
+	transportPeers := common.Map(newPeers, func(it option.WireGuardPeer) wireguard.PeerOptions {
+		return wireguard.PeerOptions{
+			Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
+			PublicKey:                   it.PublicKey,
+			PreSharedKey:                it.PreSharedKey,
+			AllowedIPs:                  it.AllowedIPs,
+			PersistentKeepaliveInterval: it.PersistentKeepaliveInterval,
+			Reserved:                    it.Reserved,
+		}
+	})
+	return w.endpoint.UpdatePeers(transportPeers)
+}

@@ -94,7 +94,7 @@ done
 
 # ── 启动 SIGHUP rotator ────────────────────────────────────────────────────
 
-CONFIGS=(/etc/sb/v6.json /etc/sb/v7.json /etc/sb/v8.json /etc/sb/v9.json /etc/sb/v10.json)
+CONFIGS=(/etc/sb/v6.json /etc/sb/v7.json /etc/sb/v8.json /etc/sb/v9.json /etc/sb/v10.json /etc/sb/v11.json /etc/sb/v12.json)
 ROTATOR_END=$END_TS
 
 rotator_loop() {

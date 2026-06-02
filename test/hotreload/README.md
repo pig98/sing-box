@@ -1,13 +1,15 @@
 # nvpn-hotreload 测试
 
 验证 fork 加的 SIGHUP 热加载逻辑：sing-box 收到 SIGHUP 时不重启 instance，
-只 swap `route.rules` / `route.rule_set` / `dns.rules`，已建立的 TCP/UDP 连接不断。
+按变化类型走 `route.rules` / `route.rule_set` / `dns.rules` 的 swap 或
+`inbound` / `outbound` / `endpoint` 的 by-tag add/remove/modify，
+已建立的 TCP/UDP 连接尽最大努力不断。
 
 > 完整设计文档见 nvpn 主仓库 `docs/sing-box-hot-reload.md`
 
 ## 一键运行
 
-### 功能测试（25 用例）
+### 功能测试（36 用例）
 
 ```bash
 # 在 dep/sing-box 目录下
@@ -15,7 +17,7 @@ docker build -f test/hotreload/Dockerfile -t sb-hotreload-test .
 docker run --rm sb-hotreload-test
 ```
 
-### 压力 + race 测试（推荐发版前跑）
+### 压力 + race 测试（发版前必跑）
 
 ```bash
 docker build -f test/hotreload/Dockerfile.race -t sb-hotreload-race .
@@ -45,7 +47,7 @@ docker run --rm -e MODE=both sb-hotreload-race
 | **T5** | **长连接保活**：50KB/s 限速下载在 reload 期间持续接收数据（核心目标） |
 | T6 | 连续多次 SIGHUP，PID 始终不变，reload 计数 ≥ 3 |
 | T7 | 无变化 SIGHUP 输出 no-op |
-| T8/T8b | outbound 变化触发 stop-restart 路径 + 重启后仍可服务 |
+| T8/T8b | outbound hot-add（v3 加 direct-alt）→ PID 不变 + clash-api 见新 outbound |
 | T9/T9b/T9c | process_name 规则 reload（按需起 processSearcher） |
 | T10/T10b | inline rule_set 引用 reload 后真生效 |
 | T11/T11b | dns.servers 变化触发 stop-restart（CanHotReload=false） |
@@ -53,6 +55,10 @@ docker run --rm -e MODE=both sb-hotreload-race
 | T13/T13b | dns.rules 清空也是 hot-reload |
 | T14/T14b | logical OR + 跨 rule_set 嵌套引用 reload 后生效 |
 | T15/T15b | rule_set 内容变化（同 tag、不同 rules）热透传 |
+| **T16/T16b/T16c** | **outbound hot-add**（v9→v11 加 direct-extra）：PID 不变 + 长连接保活 + clash-api 见新 outbound |
+| **T17/T17b/T17c** | **outbound hot-remove**（v11→v12 删 direct-alt）：PID 不变 + 长连接（走 direct）保活 + clash-api 不见 direct-alt |
+| **T18/T18b/T18c** | **inbound hot-add**（v12→v13 加 mixed-in-secondary on :7891）：PID 不变 + 长连接（走 :7890）保活 + 新 :7891 可服务 |
+| **T19/T19b/T19c** | **inbound hot-remove**（v13→v12 删 :7891）：PID 不变 + 长连接（走 :7890）保活 + :7891 已关闭 |
 
 ### 压力 (`run-stress.sh`)
 
@@ -63,7 +69,9 @@ docker run --rm -e MODE=both sb-hotreload-race
 | STRESS-3 | race detector 输出（`/tmp/race.*`）不存在 |
 | STRESS-4 | 日志无 `DATA RACE` 警告 |
 | STRESS-5 | reload 计数 ≥ rotator 触发次数 × 80% |
-| STRESS-6 | 全程未触发 stop-restart 路径（所有配置都是 rules-only diff） |
+| STRESS-6 | 全程未触发 stop-restart 路径（所有配置都是可热加载 diff） |
+
+压测 rotator 在 v6/v7/v8/v9/v10/v11/v12 之间高频切换，**含 outbound add/remove 路径**。
 
 ## 测试架构
 
@@ -75,8 +83,8 @@ docker run --rm -e MODE=both sb-hotreload-race
 │    :8080 /bigfile → 10MB file_server (用于长连接测试)            │
 │                                                                 │
 │  sing-box-nvpn (proxy)                                         │
-│    :7890 mixed inbound                                         │
-│    config swap v1..v9 触发各种路径                              │
+│    :7890 mixed inbound (T18 期间还会临时加 :7891)               │
+│    config swap v1..v13 触发各种路径                              │
 │                                                                 │
 │  curl (client)                                                  │
 │    -x 127.0.0.1:7890 http://upstream.local:8080/...            │
@@ -96,15 +104,19 @@ docker run --rm -e MODE=both sb-hotreload-race
 | `Caddyfile` | upstream HTTP server，提供 /hello 和 /bigfile |
 | `configs/v1.json` | 初始 config（无规则） |
 | `configs/v2.json` | + domain block 规则 |
-| `configs/v3.json` | + 新 outbound（触发 stop-restart） |
+| `configs/v3.json` | + 新 outbound `direct-alt`（**v2 起走 hot-add**，不再 stop-restart） |
 | `configs/v4.json` | + process_name 规则 |
 | `configs/v5.json` | + inline rule_set 引用 |
 | `configs/v6.json` | + dns section（servers + 空 rules） |
 | `configs/v7.json` | v6 + dns.rules（reject 规则） |
 | `configs/v8.json` | + logical OR 跨多个 rule_set |
 | `configs/v9.json` | v8 + rs-blocked 内容换掉 |
-| `run-test.sh` | 25 个功能 case |
-| `run-stress.sh` | 高并发 + 高频 SIGHUP，6 项检查 |
+| `configs/v10.json` | + process_name 规则（用于 stress 触发 lazy-init） |
+| `configs/v11.json` | + direct-extra outbound（T16 outbound hot-add） |
+| `configs/v12.json` | v11 - direct-alt outbound（T17 outbound hot-remove） |
+| `configs/v13.json` | v12 + mixed-in-secondary inbound on :7891（T18 inbound hot-add） |
+| `run-test.sh` | 36 个功能 case |
+| `run-stress.sh` | 高并发 + 高频 SIGHUP + outbound add/remove rotation，6 项检查 |
 
 ## 与上游 sing-box 测试的差异
 

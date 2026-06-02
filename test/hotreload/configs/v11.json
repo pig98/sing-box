@@ -1,0 +1,23 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "experimental": { "clash_api": { "external_controller": "127.0.0.1:9091" } },
+  "dns": {
+    "servers": [
+      { "tag": "local", "type": "local" }
+    ],
+    "rules": []
+  },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 7890 }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" },
+    { "type": "direct", "tag": "direct-alt" },
+    { "type": "direct", "tag": "direct-extra" }
+  ],
+  "route": {
+    "final": "direct",
+    "rules": []
+  }
+}

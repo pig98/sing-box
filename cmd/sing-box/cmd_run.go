@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	stderrors "errors"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	runtimeDebug "runtime/debug"
 	"sort"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -206,9 +209,9 @@ func run() error {
 					continue
 				}
 
-				// 可热加载：route.rules / route.rule_set / dns.rules 任一字段单独变
-				// 或同时变，均走 ReloadRules。其它字段（含 route.final / dns.final）
-				// 变化降级 stop-restart。
+				// 可热加载：route.rules / route.rule_set / dns.rules 任一字段变化，
+				// 或 inbound/outbound/endpoint 的 by-tag add/remove/modify 都走 hotReload。
+				// 其它字段（含 route.final / dns.final / log / experimental 等）降级 stop-restart。
 				if changes.CanHotReload() {
 					hotErr := hotReload(instance, newOptions, changes)
 					if hotErr == nil {
@@ -249,17 +252,123 @@ func closeMonitor(ctx context.Context) {
 	log.Fatal("sing-box did not close!")
 }
 
-// hotReload 按 changes 调用 route / dns Router 的 ReloadRules。
+// updateEndpoint 决定 modify 一个 endpoint 是用 sub-resource 级别更新还是整个重建。
+// 当前实现：WireGuard endpoint 如果仅 peers 变了 → 调 UpdatePeers（tunnel 不断）；
+// 其它字段变 / 其它类型 endpoint → 整个 Create-replace（实际把 tunnel 断了重建）。
 // [nvpn-hotreload]
+func updateEndpoint(instance *box.Box, logFactory log.Factory, mod option.ResourceModification[option.Endpoint]) error {
+	ep := mod.New
+	if mod.Old.Type == C.TypeWireGuard && mod.New.Type == C.TypeWireGuard {
+		// [nvpn-hotreload] option.Endpoint.Options 是 pointer 类型（registry 用 new(Options)
+		// 创建后再 unmarshal），所以这里 assert *option.WireGuardEndpointOptions 后解引用。
+		oldPtr, oldOK := mod.Old.Options.(*option.WireGuardEndpointOptions)
+		newPtr, newOK := mod.New.Options.(*option.WireGuardEndpointOptions)
+		if oldOK && newOK && oldPtr != nil && newPtr != nil && wireguardOnlyPeersChanged(*oldPtr, *newPtr) {
+			existing, loaded := instance.Endpoint().Get(mod.Old.Tag)
+			if loaded {
+				if updater, ok := existing.(interface {
+					UpdatePeers(peers []option.WireGuardPeer) error
+				}); ok {
+					if err := updater.UpdatePeers(newPtr.Peers); err == nil {
+						log.Info("[hotreload] wg endpoint[", mod.Old.Tag, "] peers updated without tunnel restart")
+						return nil
+					} else {
+						log.Warn(E.Cause(err, "[hotreload] wg endpoint[", mod.Old.Tag, "] UpdatePeers failed, falling back to full recreate"))
+					}
+				}
+			}
+		}
+	}
+	// 默认路径：full recreate（Create 检测到 existing tag → close + 替换）
+	name := "endpoint/" + ep.Type + "[" + ep.Tag + "]"
+	return instance.Endpoint().Create(globalCtx, instance.Router(),
+		logFactory.NewLogger(name), ep.Tag, ep.Type, ep.Options)
+}
+
+// wireguardOnlyPeersChanged 判断 wg endpoint 的 OLD 跟 NEW options 是否仅 Peers 字段变了。
+// 其它字段（PrivateKey / Address / MTU / ListenPort / DialerOptions 等）变 → 必须整个
+// recreate（拓扑改变了）。[nvpn-hotreload]
+func wireguardOnlyPeersChanged(oldOpts, newOpts option.WireGuardEndpointOptions) bool {
+	a, b := oldOpts, newOpts
+	a.Peers, b.Peers = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+// hotReload 按 changes 编排各子系统的热加载操作。[nvpn-hotreload]
 //
-// 顺序：route 先于 dns。因为 dns.rules 可能引用 rule_set，而 rule_set 由 route.Router
-// 持有 —— route 先 swap，dns 再 swap 时 RuleSetItem.Start 才能拿到新 rule_set。
+// 调度顺序（一定要按这个序列，否则中间态会出现 rule 引用不存在的 outbound 等 bug）：
 //
-// 失败语义：
-//   - route reload 失败 → 整个失败，route 已 rollback；调用方 fallback stop-restart。
-//   - dns reload 失败 → 整个失败，但 route 已经 swap 成功；同样 fallback stop-restart，
-//     stop-restart 会重新读 config 重建一切，所以中间状态不可见。
+//  1. **add new outbounds / endpoints / inbounds** —— 全新 tag 的资源先建好，
+//     这样后面 step 3 swap rules 时，rule 引用新 tag 能找到。
+//
+//  2. **modify outbounds / endpoints / inbounds** —— 同 tag 配置变了。
+//     manager.Create 检测到 existing tag → close old + 替换。OLD 上的 in-flight
+//     连接是否断要看协议（无 mux 的 direct/ss/vmess 不断；hysteria2/tuic/wg 整个
+//     断；mux 协议断 mux session）。
+//
+//  3. **swap route.rules / rule_set / dns.rules** —— rule_set 引用 outbound 通过
+//     tag 查表（route.Router.matchRule 调 r.outbound.Outbound(tag)）。step 1/2
+//     已 finished，所有引用都能解析。
+//
+//  4. **remove old outbounds / endpoints / inbounds** —— 现在 rules 已经不再引用
+//     这些 tag，可以安全 Remove。Remove 内部走 manager.Remove → common.Close。
+//
+// 失败语义：任一 step 失败 → 整个 hotReload 返回 error → cmd_run.go fallback
+// stop-restart。中间态在 stop-restart 之后被 box 重建覆盖，用户感知不到。
+//
+// 注意：失败时已经做的步骤不会回滚 —— stop-restart 之后是全新 instance，所以
+// 部分成功的状态不会持续。但日志会显示具体哪个 step 失败，方便排查。
 func hotReload(instance *box.Box, newOpts option.Options, changes option.OptionsChanges) error {
+	logFactory := instance.LogFactory()
+
+	// Step 1: Add new resources (依赖前序由 user config 顺序保证)
+	for _, ep := range changes.EndpointsChange.Added {
+		name := "endpoint/" + ep.Type + "[" + ep.Tag + "]"
+		if err := instance.Endpoint().Create(globalCtx, instance.Router(),
+			logFactory.NewLogger(name), ep.Tag, ep.Type, ep.Options); err != nil {
+			return E.Cause(err, "create endpoint[", ep.Tag, "]")
+		}
+	}
+	for _, ob := range changes.OutboundsChange.Added {
+		name := "outbound/" + ob.Type + "[" + ob.Tag + "]"
+		if err := instance.Outbound().Create(globalCtx, instance.Router(),
+			logFactory.NewLogger(name), ob.Tag, ob.Type, ob.Options); err != nil {
+			return E.Cause(err, "create outbound[", ob.Tag, "]")
+		}
+	}
+	for _, ib := range changes.InboundsChange.Added {
+		name := "inbound/" + ib.Type + "[" + ib.Tag + "]"
+		if err := instance.Inbound().Create(globalCtx, instance.Router(),
+			logFactory.NewLogger(name), ib.Tag, ib.Type, ib.Options); err != nil {
+			return E.Cause(err, "create inbound[", ib.Tag, "]")
+		}
+	}
+
+	// Step 2: Modify existing resources (Create 检测到 existing tag → close + 替换)
+	for _, mod := range changes.EndpointsChange.Modified {
+		ep := mod.New
+		if err := updateEndpoint(instance, logFactory, mod); err != nil {
+			return E.Cause(err, "modify endpoint[", ep.Tag, "]")
+		}
+	}
+	for _, mod := range changes.OutboundsChange.Modified {
+		ob := mod.New
+		name := "outbound/" + ob.Type + "[" + ob.Tag + "]"
+		if err := instance.Outbound().Create(globalCtx, instance.Router(),
+			logFactory.NewLogger(name), ob.Tag, ob.Type, ob.Options); err != nil {
+			return E.Cause(err, "modify outbound[", ob.Tag, "]")
+		}
+	}
+	for _, mod := range changes.InboundsChange.Modified {
+		ib := mod.New
+		name := "inbound/" + ib.Type + "[" + ib.Tag + "]"
+		if err := instance.Inbound().Create(globalCtx, instance.Router(),
+			logFactory.NewLogger(name), ib.Tag, ib.Type, ib.Options); err != nil {
+			return E.Cause(err, "modify inbound[", ib.Tag, "]")
+		}
+	}
+
+	// Step 3: Swap rules. route 先于 dns，因为 dns rules 可能引用 route 的 rule_set。
 	if changes.Route {
 		var rules []option.Rule
 		var ruleSets []option.RuleSet
@@ -278,6 +387,43 @@ func hotReload(instance *box.Box, newOpts option.Options, changes option.Options
 		}
 		if err := instance.DNSRouter().ReloadRules(globalCtx, dnsRules); err != nil {
 			return E.Cause(err, "reload dns rules")
+		}
+	}
+
+	// Step 4: Remove old resources（rules 已经不再引用它们）
+	for _, tag := range changes.InboundsChange.Removed {
+		if err := instance.Inbound().Remove(tag); err != nil {
+			return E.Cause(err, "remove inbound[", tag, "]")
+		}
+	}
+	// [nvpn-hotreload] outbound 之间可能有依赖（selector/urltest/chain 引用其它 outbound），
+	// manager.Remove() 内部检查 dependByTag 非空时拒绝。这里用 retry loop：
+	// 每轮跳过 "is depended by" 错误，下一轮重试。dependents 先删 → 依赖项才能删。
+	// 极端 case：循环依赖会导致 progress=false → 报错。
+	remaining := changes.OutboundsChange.Removed
+	for len(remaining) > 0 {
+		var stillFailing []string
+		progress := false
+		for _, tag := range remaining {
+			err := instance.Outbound().Remove(tag)
+			if err == nil {
+				progress = true
+				continue
+			}
+			if stderrors.Is(err, outbound.ErrOutboundHasDependents) {
+				stillFailing = append(stillFailing, tag)
+				continue
+			}
+			return E.Cause(err, "remove outbound[", tag, "]")
+		}
+		if !progress {
+			return E.New("circular outbound dependency removing: ", strings.Join(stillFailing, ", "))
+		}
+		remaining = stillFailing
+	}
+	for _, tag := range changes.EndpointsChange.Removed {
+		if err := instance.Endpoint().Remove(tag); err != nil {
+			return E.Cause(err, "remove endpoint[", tag, "]")
 		}
 	}
 	return nil

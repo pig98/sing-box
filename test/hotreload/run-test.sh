@@ -147,34 +147,33 @@ else
     fail "T7 unchanged SIGHUP 没有 no-op 日志"
 fi
 
-# ── T8: 改 outbound（v3）触发 DiffOptions 走 stop-restart（PID 应变化） ────
+# ── T8: 改 outbound（v3 新增 direct-alt）现在走 hot-reload（不 stop-restart） ────
+# 历史：之前 outbound 变化只能 stop-restart；新版支持 hot add/remove/modify。
+# 期望：PID 不变 + 日志含 hot-reload + 新 outbound 出现在 clash-api。
 
-info "[T8] 切到 v3 (新增 direct-alt outbound)：DiffOptions 应识别为 non-route 变化，走 stop-restart"
+info "[T8] 切到 v3 (新增 direct-alt outbound)：outbound hot-add 验证（不重启）"
 OLD_PID=$SB_PID
+PRE_T8_RELOAD=$(grep "rules reloaded without restart" $SB_LOG | wc -l)
 cp /etc/sb/v3.json $ACTIVE_CFG
 kill -HUP $SB_PID
-# stop-restart 需要时间：cancel + Close + 重建 instance + Start
-sleep 3
-# sing-box 重启后是个新进程，PID 变化（但同一个 systemd / shell parent 视角下，
-# 旧 PID 短暂存在，然后 exec 新进程；实际上 cmd_run.go 内部循环里没 exec，
-# 是同一 process 创建新 box.New。所以 PID 不变？让我们检查日志判断）。
-# 关键看日志含 "non-route fields changed" 标记。
-if grep -q "non-reloadable fields changed, doing stop-restart" $SB_LOG; then
-    pass "T8 outbound 变化触发 stop-restart 路径（DiffOptions 工作）"
+sleep 1
+NEW_T8_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$OLD_PID" = "$NEW_T8_PID" ] && kill -0 $NEW_T8_PID 2>/dev/null; then
+    pass "T8 outbound hot-add 未触发 stop-restart（PID=$NEW_T8_PID 不变）"
 else
-    fail "T8 outbound 变化没走 stop-restart 路径"
+    fail "T8 PID 变了或进程死了（OLD=$OLD_PID, NEW=$NEW_T8_PID）"
 fi
-
-# 再次验证 sing-box 还能服务（restart 后应当能正常 proxy）
-RESULT8=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
-    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
-if [ "$RESULT8" = "200" ]; then
-    pass "T8b stop-restart 后 sing-box 仍可服务（200 OK）"
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/direct-alt | grep -q "direct-alt"; then
+    pass "T8b clash-api 能看到新加的 direct-alt outbound"
 else
-    fail "T8b stop-restart 后 sing-box 服务异常（HTTP $RESULT8）"
+    fail "T8b clash-api 看不到 direct-alt（hot-add 没生效）"
 fi
+# 长连接此时仍在跑（从 T5/T6 起来的），验证 outbound 增删不影响它
+sleep 1
+BYTES_T8=$(stat -c %s $LONGCONN_OUT 2>/dev/null || echo 0)
+info "T8c 长连接累计 $BYTES_T8 bytes（outbound 变化不应中断已建连接）"
 
-# 找出当前 sing-box 进程（可能 PID 变了）
+# 找出当前 sing-box 进程
 NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
 info "OLD PID=$OLD_PID, NEW PID=$NEW_SB_PID"
 
@@ -349,6 +348,133 @@ else
 fi
 
 NEW_SB_PID=$POST_T15_PID
+
+# ── T16: 启动一个新长连接 + hot-add outbound (v9→v11) ─────────────────────
+
+info "[T16] 切到 v11（追加 direct-extra outbound）：outbound hot-add 验证"
+# 起一个新长连接，等会儿测它会不会断
+rm -f /tmp/longconn2.out
+( curl -s --max-time 30 --limit-rate 50K \
+       -x 127.0.0.1:7890 http://upstream.local:8080/bigfile \
+       -o /tmp/longconn2.out 2> /tmp/curl-longconn2.err ) &
+LONG2_PID=$!
+sleep 1.5
+BYTES_T16_BEFORE=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+info "T16 长连接预热 $BYTES_T16_BEFORE bytes"
+
+PRE_T16_PID=$NEW_SB_PID
+cp /etc/sb/v11.json $ACTIVE_CFG
+kill -HUP $PRE_T16_PID
+sleep 1
+POST_T16_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T16_PID" = "$POST_T16_PID" ] && kill -0 $POST_T16_PID 2>/dev/null; then
+    pass "T16 outbound hot-add 未触发 stop-restart（PID=$POST_T16_PID 不变）"
+else
+    fail "T16 PID 变了或进程死了（PRE=$PRE_T16_PID, POST=$POST_T16_PID）"
+fi
+# 长连接是否在 hot-add 后继续接收
+sleep 1
+BYTES_T16_AFTER=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+if [ "$BYTES_T16_AFTER" -gt "$BYTES_T16_BEFORE" ]; then
+    pass "T16b 长连接 outbound hot-add 期间保活：$BYTES_T16_BEFORE → $BYTES_T16_AFTER bytes"
+else
+    fail "T16b 长连接断了：仍 $BYTES_T16_BEFORE bytes"
+fi
+# 新 outbound 应能 query 到（通过 clash-api）
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/direct-extra | grep -q "direct-extra"; then
+    pass "T16c clash-api 能看到新加的 direct-extra outbound"
+else
+    fail "T16c clash-api 看不到 direct-extra（hot-add 没生效）"
+fi
+
+# ── T17: hot-remove outbound (v11→v12 删 direct-alt) ───────────────────
+
+info "[T17] 切到 v12（删 direct-alt outbound）：outbound hot-remove"
+BYTES_T17_BEFORE=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+cp /etc/sb/v12.json $ACTIVE_CFG
+kill -HUP $POST_T16_PID
+sleep 1
+POST_T17_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T16_PID" = "$POST_T17_PID" ] && kill -0 $POST_T17_PID 2>/dev/null; then
+    pass "T17 outbound hot-remove 未触发 stop-restart（PID=$POST_T17_PID 不变）"
+else
+    fail "T17 PID 变了（PRE=$POST_T16_PID, POST=$POST_T17_PID）"
+fi
+sleep 1
+BYTES_T17_AFTER=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+if [ "$BYTES_T17_AFTER" -gt "$BYTES_T17_BEFORE" ]; then
+    pass "T17b 长连接 hot-remove 期间保活：$BYTES_T17_BEFORE → $BYTES_T17_AFTER bytes（长连接走 direct，没被 remove 影响）"
+else
+    fail "T17b 长连接断了：卡在 $BYTES_T17_BEFORE bytes"
+fi
+# direct-alt 应该没了
+if ! curl -s --max-time 2 http://127.0.0.1:9091/proxies/direct-alt | grep -q "direct-alt"; then
+    pass "T17c clash-api direct-alt 已不存在（hot-remove 生效）"
+else
+    fail "T17c direct-alt 仍可查到（remove 没生效）"
+fi
+
+# ── T18: hot-add inbound (v12→v13 加 mixed-in-secondary on :7891) ─────
+
+info "[T18] 切到 v13（追加 mixed-in-secondary on :7891）：inbound hot-add"
+BYTES_T18_BEFORE=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+cp /etc/sb/v13.json $ACTIVE_CFG
+kill -HUP $POST_T17_PID
+sleep 1
+POST_T18_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T17_PID" = "$POST_T18_PID" ] && kill -0 $POST_T18_PID 2>/dev/null; then
+    pass "T18 inbound hot-add 未触发 stop-restart（PID=$POST_T18_PID 不变）"
+else
+    fail "T18 PID 变了（PRE=$POST_T17_PID, POST=$POST_T18_PID）"
+fi
+sleep 0.5
+BYTES_T18_AFTER=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+if [ "$BYTES_T18_AFTER" -gt "$BYTES_T18_BEFORE" ]; then
+    pass "T18b 长连接 inbound hot-add 期间保活（老 :7890 不动）：$BYTES_T18_BEFORE → $BYTES_T18_AFTER bytes"
+else
+    fail "T18b 长连接断了：卡在 $BYTES_T18_BEFORE bytes"
+fi
+# 新 inbound :7891 应能接受连接
+RESULT_T18=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7891 http://upstream.local:8080/hello)
+if [ "$RESULT_T18" = "200" ]; then
+    pass "T18c 新 inbound :7891 可服务（HTTP 200）"
+else
+    fail "T18c 新 inbound :7891 无响应（HTTP $RESULT_T18）"
+fi
+
+# ── T19: hot-remove inbound (v13→v12 删 mixed-in-secondary) ────────────
+
+info "[T19] 切回 v12（删 mixed-in-secondary）：inbound hot-remove"
+BYTES_T19_BEFORE=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+cp /etc/sb/v12.json $ACTIVE_CFG
+kill -HUP $POST_T18_PID
+sleep 1
+POST_T19_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T18_PID" = "$POST_T19_PID" ] && kill -0 $POST_T19_PID 2>/dev/null; then
+    pass "T19 inbound hot-remove 未触发 stop-restart（PID=$POST_T19_PID 不变）"
+else
+    fail "T19 PID 变了（PRE=$POST_T18_PID, POST=$POST_T19_PID）"
+fi
+sleep 0.5
+BYTES_T19_AFTER=$(stat -c %s /tmp/longconn2.out 2>/dev/null || echo 0)
+if [ "$BYTES_T19_AFTER" -gt "$BYTES_T19_BEFORE" ]; then
+    pass "T19b 长连接（走 :7890）hot-remove 期间保活：$BYTES_T19_BEFORE → $BYTES_T19_AFTER bytes"
+else
+    fail "T19b 长连接断了"
+fi
+# 7891 应该没了
+RESULT_T19=$(curl -s --max-time 2 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7891 http://upstream.local:8080/hello 2>/dev/null)
+# curl 失败时 -w 输出 "000"；不再 `|| echo 000`（会产生 "000000" 重复）
+if [ -z "$RESULT_T19" ] || [ "$RESULT_T19" = "000" ]; then
+    pass "T19c :7891 已关闭（curl 无连接，code=$RESULT_T19）"
+else
+    fail "T19c :7891 仍可连（HTTP $RESULT_T19，remove 没生效）"
+fi
+
+NEW_SB_PID=$POST_T19_PID
+kill $LONG2_PID 2>/dev/null
 
 # ── cleanup ────────────────────────────────────────────────────────────────
 

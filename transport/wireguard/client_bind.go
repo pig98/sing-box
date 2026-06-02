@@ -27,6 +27,7 @@ type ClientBind struct {
 	bindCtx             context.Context
 	bindDone            context.CancelFunc
 	dialer              N.Dialer
+	reservedMu          sync.RWMutex // [nvpn-hotreload] 保护 reservedForEndpoint map 读写
 	reservedForEndpoint map[netip.AddrPort][3]uint8
 	connAccess          sync.Mutex
 	conn                *wireConn
@@ -175,7 +176,10 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 			buf = buf[offset:]
 		}
 		if len(buf) > 3 {
+			// [nvpn-hotreload] RLock 配 SetReservedForEndpoint 的 Lock，避免 map race
+			c.reservedMu.RLock()
 			reserved, loaded := c.reservedForEndpoint[destination]
+			c.reservedMu.RUnlock()
 			if !loaded {
 				reserved = c.reserved
 			}
@@ -203,7 +207,19 @@ func (c *ClientBind) BatchSize() int {
 }
 
 func (c *ClientBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
+	// [nvpn-hotreload] Lock 配 Send 路径里的 RLock；wireguard-go send workers 并发读这个 map。
+	c.reservedMu.Lock()
+	defer c.reservedMu.Unlock()
 	c.reservedForEndpoint[destination] = reserved
+}
+
+// ClearReservedEndpoints 清空整个 reservedForEndpoint map，给 hot-reload UpdatePeers 用：
+// 老 peer 的 reserved 条目不能漏出到新 peer 集合里。调用 SetReservedForEndpoint 前先 Clear。
+// [nvpn-hotreload]
+func (c *ClientBind) ClearReservedEndpoints() {
+	c.reservedMu.Lock()
+	defer c.reservedMu.Unlock()
+	c.reservedForEndpoint = make(map[netip.AddrPort][3]uint8)
 }
 
 type wireConn struct {

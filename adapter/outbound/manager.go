@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	stderrors "errors"
 	"io"
 	"os"
 	"strings"
@@ -17,6 +18,10 @@ import (
 )
 
 var _ adapter.OutboundManager = (*Manager)(nil)
+
+// ErrOutboundHasDependents 由 Remove 返回，表示有其它 outbound 还引用着目标 tag。
+// 调用方可用 errors.Is 判断后做 retry（先删 dependent 后删 dependency）。[nvpn-hotreload]
+var ErrOutboundHasDependents = stderrors.New("outbound has dependents")
 
 type Manager struct {
 	logger                  log.ContextLogger
@@ -240,7 +245,7 @@ func (m *Manager) Remove(tag string) error {
 	}
 	dependBy := m.dependByTag[tag]
 	if len(dependBy) > 0 {
-		return E.New("outbound[", tag, "] is depended by ", strings.Join(dependBy, ", "))
+		return E.Cause(ErrOutboundHasDependents, "outbound[", tag, "] is depended by ", strings.Join(dependBy, ", "))
 	}
 	dependencies := outbound.Dependencies()
 	for _, dependency := range dependencies {
@@ -293,6 +298,18 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 			panic("invalid inbound index")
 		}
 		m.outbounds = append(m.outbounds[:existsIndex], m.outbounds[existsIndex+1:]...)
+		// [nvpn-hotreload] 替换 existing tag 时，先把 OLD outbound 在 dependByTag 里
+		// 留下的反向引用清掉，否则 hot-reload 反复 modify 同一 tag 会让 dependByTag
+		// 无限累积；后续 Remove() 也会被误判为「has dependents」拒绝。
+		oldDependencies := existsOutbound.Dependencies()
+		for _, dependency := range oldDependencies {
+			m.dependByTag[dependency] = common.Filter(m.dependByTag[dependency], func(it string) bool {
+				return it != tag
+			})
+			if len(m.dependByTag[dependency]) == 0 {
+				delete(m.dependByTag, dependency)
+			}
+		}
 	}
 	m.outbounds = append(m.outbounds, outbound)
 	m.outboundByTag[tag] = outbound

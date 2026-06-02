@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -32,11 +33,13 @@ import (
 type Endpoint struct {
 	options        EndpointOptions
 	peers          []peerConfig
+	peersMu        sync.Mutex // [nvpn-hotreload] 保护 peers 跟 UpdatePeers
 	ipcConf        string
 	allowedAddress []netip.Prefix
 	tunDevice      Device
 	natDevice      NatDevice
 	device         *device.Device
+	bind           conn.Bind // [nvpn-hotreload] 保留 bind 让 UpdatePeers 能更新 reservedForEndpoint
 	allowedIPs     *device.AllowedIPs
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
@@ -208,6 +211,7 @@ func (e *Endpoint) Start(resolve bool) error {
 		return E.Cause(err, "setup wireguard: \n", ipcConf.String())
 	}
 	e.device = wgDevice
+	e.bind = bind // [nvpn-hotreload] 留给 UpdatePeers 用
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
 	if e.pause != nil {
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
@@ -292,4 +296,143 @@ func (c peerConfig) GenerateIpcLines() string {
 		ipcLines.WriteString("\npersistent_keepalive_interval=" + F.ToString(c.keepalive))
 	}
 	return ipcLines.String()
+}
+
+// [nvpn-hotreload] ─────────────────────────────────────────────────────────────
+// Hot-reload peer 增量更新支持
+
+// buildPeerConfigs 从 PeerOptions 列表构造 peerConfig 列表 + allowedAddress union。
+// 抽自 NewEndpoint 里的同名逻辑，让 UpdatePeers 复用。
+func buildPeerConfigs(rawPeers []PeerOptions) ([]peerConfig, []netip.Prefix, error) {
+	var peers []peerConfig
+	for peerIndex, rawPeer := range rawPeers {
+		peer := peerConfig{
+			allowedIPs: rawPeer.AllowedIPs,
+			keepalive:  rawPeer.PersistentKeepaliveInterval,
+		}
+		if rawPeer.Endpoint.Addr.IsValid() {
+			peer.endpoint = rawPeer.Endpoint.AddrPort()
+		} else if rawPeer.Endpoint.IsDomain() {
+			peer.destination = rawPeer.Endpoint
+		}
+		publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
+		if err != nil {
+			return nil, nil, E.Cause(err, "decode public key for peer ", peerIndex)
+		}
+		peer.publicKeyHex = hex.EncodeToString(publicKeyBytes)
+		if rawPeer.PreSharedKey != "" {
+			preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
+			if err != nil {
+				return nil, nil, E.Cause(err, "decode pre shared key for peer ", peerIndex)
+			}
+			peer.preSharedKeyHex = hex.EncodeToString(preSharedKeyBytes)
+		}
+		if len(rawPeer.AllowedIPs) == 0 {
+			return nil, nil, E.New("missing allowed ips for peer ", peerIndex)
+		}
+		if len(rawPeer.Reserved) > 0 {
+			if len(rawPeer.Reserved) != 3 {
+				return nil, nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(peer.reserved))
+			}
+			copy(peer.reserved[:], rawPeer.Reserved[:])
+		}
+		peers = append(peers, peer)
+	}
+	var allowedPrefixBuilder netipx.IPSetBuilder
+	for _, peer := range rawPeers {
+		for _, prefix := range peer.AllowedIPs {
+			allowedPrefixBuilder.AddPrefix(prefix)
+		}
+	}
+	allowedIPSet, err := allowedPrefixBuilder.IPSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return peers, allowedIPSet.Prefixes(), nil
+}
+
+// UpdatePeers 不重启 wireguard tunnel 的前提下替换 peer 列表（替换语义：
+// 旧 peer 全部卸下、新 peer 全部装上，public_key 不变的 peer 由 wireguard-go
+// device 内部按 key 匹配复用握手状态，所以"同 key 改 endpoint"不会触发 rehandshake）。
+//
+// 强制约束：新 peers 的 allowed_ip 并集必须跟旧的完全相同。tun device 的
+// allowed_addresses 是 Start 时固定的，运行期改不动；如果新增了一段 prefix，
+// 走这段的 destination 不会被路由进 tunnel → 流量丢。所以 union 不等就 reject。
+// 调用方据此 fallback 整个 endpoint recreate。
+//
+// 调用前提：device 必须已经 Start 过（e.device != nil）。
+// [nvpn-hotreload]
+func (e *Endpoint) UpdatePeers(newRawPeers []PeerOptions) error {
+	e.peersMu.Lock()
+	defer e.peersMu.Unlock()
+
+	if e.device == nil {
+		return E.New("wireguard endpoint not started")
+	}
+
+	newPeers, newAllowedAddress, err := buildPeerConfigs(newRawPeers)
+	if err != nil {
+		return E.Cause(err, "build new peer configs")
+	}
+
+	// 检查 allowed_address 集合相同
+	if !prefixSliceEqualSet(newAllowedAddress, e.allowedAddress) {
+		return E.New("wireguard allowed_ips union changed (old=", len(e.allowedAddress),
+			" new=", len(newAllowedAddress), "); cannot update peers in place")
+	}
+
+	// 解析域名 endpoint
+	for peerIndex, peer := range newPeers {
+		if !peer.endpoint.IsValid() && peer.destination.IsDomain() {
+			destinationAddress, err := e.options.ResolvePeer(peer.destination.Fqdn)
+			if err != nil {
+				return E.Cause(err, "resolve endpoint domain for peer[", peerIndex, "]: ", peer.destination)
+			}
+			newPeers[peerIndex].endpoint = netip.AddrPortFrom(destinationAddress, peer.destination.Port)
+		}
+	}
+
+	// 构造 IPC：replace_peers=true 让 device 原子替换 peer 列表
+	var ipcConf strings.Builder
+	ipcConf.WriteString("replace_peers=true")
+	for _, peer := range newPeers {
+		ipcConf.WriteString(peer.GenerateIpcLines())
+	}
+	if err := e.device.IpcSet(ipcConf.String()); err != nil {
+		return E.Cause(err, "wireguard IpcSet for peer update")
+	}
+
+	// 更新 bind 的 reservedForEndpoint —— 先清空老 peer 的 reserved 条目（M1 修复：
+	// 否则被删的 peer 的 reserved 字节会泄漏到新 peer 集合）。仅对自有 ClientBind 有效；
+	// upstream StdNetBind（dialer 实现 WireGuardListener 时走的）我们不动。
+	if cb, ok := e.bind.(*ClientBind); ok {
+		cb.ClearReservedEndpoints()
+	}
+	if e.bind != nil {
+		for _, peer := range newPeers {
+			if peer.reserved != [3]uint8{} && peer.endpoint.IsValid() {
+				e.bind.SetReservedForEndpoint(peer.endpoint, peer.reserved)
+			}
+		}
+	}
+
+	e.peers = newPeers
+	return nil
+}
+
+// prefixSliceEqualSet 判断两个 prefix slice 作为集合是否相等（不考虑顺序）。
+func prefixSliceEqualSet(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	aSet := make(map[netip.Prefix]struct{}, len(a))
+	for _, p := range a {
+		aSet[p] = struct{}{}
+	}
+	for _, p := range b {
+		if _, ok := aSet[p]; !ok {
+			return false
+		}
+	}
+	return true
 }

@@ -212,3 +212,170 @@ func TestDiffOptions_CanHotReload_RequiresChange(t *testing.T) {
 	c := DiffOptions(Options{}, Options{})
 	require.False(t, c.CanHotReload(), "完全相同 → CanHotReload=false")
 }
+
+// [nvpn-hotreload] 以下覆盖 resource-level (inbound/outbound/endpoint) by-tag diff
+
+func TestDiffInbounds_AddRemoveModify(t *testing.T) {
+	a := []Inbound{
+		{Type: "mixed", Tag: "in-mixed"},
+		{Type: "tun", Tag: "in-tun"},
+	}
+	b := []Inbound{
+		{Type: "mixed", Tag: "in-mixed"}, // unchanged
+		{Type: "socks", Tag: "in-socks"}, // added
+		// in-tun removed
+	}
+	d := DiffInbounds(a, b)
+	require.Len(t, d.Added, 1)
+	require.Equal(t, "in-socks", d.Added[0].Tag)
+	require.Len(t, d.Removed, 1)
+	require.Equal(t, "in-tun", d.Removed[0])
+	require.Len(t, d.Modified, 0)
+	require.True(t, d.NonEmpty())
+}
+
+func TestDiffOutbounds_ModifyOnly(t *testing.T) {
+	a := []Outbound{
+		{Type: "direct", Tag: "direct"},
+		{Type: "shadowsocks", Tag: "ss1", Options: "old-password"},
+	}
+	b := []Outbound{
+		{Type: "direct", Tag: "direct"},
+		{Type: "shadowsocks", Tag: "ss1", Options: "new-password"}, // modified
+	}
+	d := DiffOutbounds(a, b)
+	require.Len(t, d.Added, 0)
+	require.Len(t, d.Removed, 0)
+	require.Len(t, d.Modified, 1)
+	require.Equal(t, "ss1", d.Modified[0].New.Tag)
+	require.Equal(t, "old-password", d.Modified[0].Old.Options)
+	require.Equal(t, "new-password", d.Modified[0].New.Options)
+	require.True(t, d.NonEmpty())
+}
+
+func TestDiffOutbounds_ReorderOnly_NonEmptyIsFalse(t *testing.T) {
+	// 顺序变但 tag 内容一样 → by-tag diff 是空
+	a := []Outbound{
+		{Type: "direct", Tag: "A"},
+		{Type: "direct", Tag: "B"},
+	}
+	b := []Outbound{
+		{Type: "direct", Tag: "B"},
+		{Type: "direct", Tag: "A"},
+	}
+	d := DiffOutbounds(a, b)
+	require.False(t, d.NonEmpty(), "仅顺序变 → 没有真实增量")
+}
+
+func TestDiffEndpoints_AddOnly(t *testing.T) {
+	a := []Endpoint{{Type: "wireguard", Tag: "wg-A"}}
+	b := []Endpoint{
+		{Type: "wireguard", Tag: "wg-A"},
+		{Type: "wireguard", Tag: "wg-B"},
+	}
+	d := DiffEndpoints(a, b)
+	require.Len(t, d.Added, 1)
+	require.Equal(t, "wg-B", d.Added[0].Tag)
+	require.Empty(t, d.Removed)
+	require.Empty(t, d.Modified)
+}
+
+func TestCanHotReload_OutboundAddOnly(t *testing.T) {
+	a := Options{Outbounds: []Outbound{{Type: "direct", Tag: "direct"}}}
+	b := Options{Outbounds: []Outbound{
+		{Type: "direct", Tag: "direct"},
+		{Type: "shadowsocks", Tag: "ss-new", Options: "config"},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.Outbounds)
+	require.Len(t, c.OutboundsChange.Added, 1)
+	require.True(t, c.CanHotReload(), "outbound 新增 → 可热加载")
+}
+
+func TestCanHotReload_InboundRemoveOnly(t *testing.T) {
+	a := Options{Inbounds: []Inbound{
+		{Type: "mixed", Tag: "in-mixed"},
+		{Type: "tun", Tag: "in-tun"},
+	}}
+	b := Options{Inbounds: []Inbound{{Type: "mixed", Tag: "in-mixed"}}}
+	c := DiffOptions(a, b)
+	require.True(t, c.Inbounds)
+	require.Len(t, c.InboundsChange.Removed, 1)
+	require.True(t, c.CanHotReload())
+}
+
+func TestCanHotReload_OutboundAddPlusRouteRules(t *testing.T) {
+	// outbound 新增 + route.rules 同时改 → 可热加载
+	a := Options{
+		Outbounds: []Outbound{{Type: "direct", Tag: "direct"}},
+		Route:     &RouteOptions{Rules: []Rule{}},
+	}
+	b := Options{
+		Outbounds: []Outbound{
+			{Type: "direct", Tag: "direct"},
+			{Type: "shadowsocks", Tag: "ss-new"},
+		},
+		Route: &RouteOptions{Rules: []Rule{{Type: "default"}}},
+	}
+	c := DiffOptions(a, b)
+	require.True(t, c.CanHotReload(), "outbound add + route.rules → 都可热加载")
+}
+
+func TestCanHotReload_OutboundReorderOnly_False(t *testing.T) {
+	// outbound 顺序变（语义无变化）→ Outbounds=true 但 OutboundsChange 空 →
+	// CanHotReload=false（没真实变化可做）
+	a := Options{Outbounds: []Outbound{
+		{Type: "direct", Tag: "A"},
+		{Type: "direct", Tag: "B"},
+	}}
+	b := Options{Outbounds: []Outbound{
+		{Type: "direct", Tag: "B"},
+		{Type: "direct", Tag: "A"},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.Outbounds, "DeepEqual 失败")
+	require.False(t, c.OutboundsChange.NonEmpty(), "by-tag 无变化")
+	require.False(t, c.CanHotReload(), "无实质变化 → 不做事")
+}
+
+func TestCanHotReload_LogChange_StillFalse(t *testing.T) {
+	// log 变了 + outbound 也变了 → 因为 log 不可热加载 → 整体 false
+	a := Options{
+		Log:       &LogOptions{Level: "info"},
+		Outbounds: []Outbound{{Type: "direct", Tag: "direct"}},
+	}
+	b := Options{
+		Log: &LogOptions{Level: "debug"},
+		Outbounds: []Outbound{
+			{Type: "direct", Tag: "direct"},
+			{Type: "shadowsocks", Tag: "ss"},
+		},
+	}
+	c := DiffOptions(a, b)
+	require.True(t, c.Log)
+	require.True(t, c.Outbounds)
+	require.False(t, c.CanHotReload(), "log 不可热加载 → 整体降级")
+}
+
+func TestNothing_OutboundChange_False(t *testing.T) {
+	a := Options{Outbounds: []Outbound{{Type: "direct", Tag: "direct"}}}
+	b := Options{Outbounds: []Outbound{{Type: "direct", Tag: "direct"}, {Type: "direct", Tag: "alt"}}}
+	c := DiffOptions(a, b)
+	require.False(t, c.Nothing(), "outbound 变了 → 不是 Nothing")
+}
+
+// [nvpn-hotreload] 仅 outbound 顺序变 → 应当 Nothing()=true，不触发 stop-restart
+func TestNothing_OutboundReorderOnly_True(t *testing.T) {
+	a := Options{Outbounds: []Outbound{
+		{Type: "direct", Tag: "A"},
+		{Type: "direct", Tag: "B"},
+	}}
+	b := Options{Outbounds: []Outbound{
+		{Type: "direct", Tag: "B"},
+		{Type: "direct", Tag: "A"},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.Outbounds, "DeepEqual 失败")
+	require.False(t, c.OutboundsChange.NonEmpty(), "by-tag 无变化")
+	require.True(t, c.Nothing(), "纯顺序变 → Nothing=true（不该 stop-restart）")
+}

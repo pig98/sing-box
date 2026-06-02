@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -33,6 +34,7 @@ type Router struct {
 	dnsTransport      adapter.DNSTransportManager
 	connection        adapter.ConnectionManager
 	network           adapter.NetworkManager
+	rulesMu           sync.RWMutex // [nvpn-hotreload] 保护 rules / ruleSets / ruleSetMap，给 ReloadRules 用
 	rules             []adapter.Rule
 	needFindProcess   bool
 	ruleSets          []adapter.RuleSet
@@ -226,4 +228,69 @@ func (r *Router) NeedFindProcess() bool {
 func (r *Router) ResetNetwork() {
 	r.network.ResetNetwork()
 	r.dns.ResetNetwork()
+}
+
+// ReloadRules 热加载 route.rules + route.rule_set，不重启 instance、不影响已建立连接。
+// [nvpn-hotreload]
+//
+// 流程：
+//  1. 锁外先 parse + 校验新 rules / ruleSets（失败不影响运行态）
+//  2. 短暂 lock + swap r.rules / r.ruleSets / r.ruleSetMap
+//  3. 锁外 Close 旧 ruleSets（含 fswatcher）
+//
+// 限制：rule 引用的 outbound tag 在 swap 时已经存在；不存在的话 sing-box 在
+// match 时会跳到 default outbound（route.final），不报错。新 ruleSet 需要 Start
+// 之后（含 fswatcher）才完整工作 — 这里调用 StartContext 拉起。
+func (r *Router) ReloadRules(ctx context.Context, newRules []option.Rule, newRuleSets []option.RuleSet) error {
+	// 1. 锁外 parse 新 rules
+	rules := make([]adapter.Rule, 0, len(newRules))
+	for i, opts := range newRules {
+		rule, err := R.NewRule(r.ctx, r.logger, opts, false)
+		if err != nil {
+			return E.Cause(err, "parse rule[", i, "]")
+		}
+		rules = append(rules, rule)
+	}
+
+	// 2. 锁外 parse + Start 新 ruleSets（含 fswatcher）
+	ruleSets := make([]adapter.RuleSet, 0, len(newRuleSets))
+	ruleSetMap := make(map[string]adapter.RuleSet, len(newRuleSets))
+	for i, opts := range newRuleSets {
+		if _, exists := ruleSetMap[opts.Tag]; exists {
+			return E.New("duplicate rule-set tag: ", opts.Tag)
+		}
+		ruleSet, err := R.NewRuleSet(r.ctx, r.logger, opts)
+		if err != nil {
+			return E.Cause(err, "parse rule-set[", i, "]")
+		}
+		// 新建的 rule-set 需要 StartContext 才能完整工作（含 fswatcher）
+		if err := ruleSet.StartContext(ctx, adapter.NewHTTPStartContext(ctx)); err != nil {
+			// 启动失败：clean up 已建的 ruleSet 然后返回
+			for _, rs := range ruleSets {
+				_ = rs.Close()
+			}
+			_ = ruleSet.Close()
+			return E.Cause(err, "start rule-set[", i, "]")
+		}
+		ruleSets = append(ruleSets, ruleSet)
+		ruleSetMap[opts.Tag] = ruleSet
+	}
+
+	// 3. 短暂 lock + swap
+	r.rulesMu.Lock()
+	oldRules := r.rules
+	oldRuleSets := r.ruleSets
+	r.rules = rules
+	r.ruleSets = ruleSets
+	r.ruleSetMap = ruleSetMap
+	r.rulesMu.Unlock()
+
+	// 4. 锁外释放旧资源
+	for _, rs := range oldRuleSets {
+		_ = rs.Close()
+	}
+	_ = oldRules // gc
+
+	r.logger.Info("[hotreload] router rules reloaded: ", len(rules), " rules / ", len(ruleSets), " rule-sets")
+	return nil
 }

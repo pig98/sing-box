@@ -9,6 +9,7 @@ import (
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -28,6 +29,9 @@ type Router interface {
 	NeedFindProcess() bool
 	AppendTracker(tracker ConnectionTracker)
 	ResetNetwork()
+	// [nvpn-hotreload] 热加载 route.rules + route.rule_set，不重启 instance、不影响已建立连接。
+	// 详见 route/router.go ReloadRules。
+	ReloadRules(ctx context.Context, rules []option.Rule, ruleSets []option.RuleSet) error
 }
 
 type ConnectionTracker interface {

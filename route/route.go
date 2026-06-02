@@ -436,8 +436,14 @@ func (r *Router) matchRule(
 		metadata.IPVersion = 6
 	}
 
+	// [nvpn-hotreload] snapshot rules 引用，让 match 期间不持锁；
+	// ReloadRules 时 swap r.rules 不影响正在 match 的 goroutine。
+	r.rulesMu.RLock()
+	rulesSnapshot := r.rules
+	r.rulesMu.RUnlock()
+
 match:
-	for currentRuleIndex, currentRule := range r.rules {
+	for currentRuleIndex, currentRule := range rulesSnapshot {
 		metadata.ResetRuleCache()
 		if !currentRule.Match(metadata) {
 			continue

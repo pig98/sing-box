@@ -184,6 +184,23 @@ func run() error {
 					log.Error(E.Cause(err, "reload service"))
 					continue
 				}
+				// [nvpn-hotreload] 优先尝试热加载 route.rules / rule_set，不重启
+				// instance、不断已建立的 TCP/UDP 连接。失败 / 不支持的字段变化时
+				// 由用户决定走 stop+restart 路径（发 SIGTERM 然后重启）。
+				if newOptions, rErr := readConfigAndMerge(); rErr == nil && newOptions.Route != nil {
+					hotErr := instance.Router().ReloadRules(globalCtx, newOptions.Route.Rules, newOptions.Route.RuleSet)
+					if hotErr == nil {
+						log.Info("[hotreload] SIGHUP: rules reloaded without restart")
+						continue
+					}
+					log.Error(E.Cause(hotErr, "hot reload rules failed"))
+					// 不 fallback 自动 stop-restart — 让用户显式发 SIGTERM
+					continue
+				} else if rErr != nil {
+					log.Error(E.Cause(rErr, "read config on SIGHUP"))
+					continue
+				}
+				// newOptions.Route 为 nil：当 stop-restart
 			}
 			cancel()
 			closeCtx, closed := context.WithCancel(context.Background())

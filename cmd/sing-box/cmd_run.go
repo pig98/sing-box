@@ -170,37 +170,54 @@ func run() error {
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(osSignals)
+	// [nvpn-hotreload] 维持当前 instance 对应的 Options，让 SIGHUP 时可以跟新 config diff
+	var currentOptions option.Options
 	for {
 		instance, cancel, err := create()
 		if err != nil {
 			return err
 		}
+		// 拿最近一次 create 用的 options（create 内部读 config 后用，这里重新读一次）
+		if opts, optErr := readConfigAndMerge(); optErr == nil {
+			currentOptions = opts
+		}
 		runtimeDebug.FreeOSMemory()
 		for {
 			osSignal := <-osSignals
 			if osSignal == syscall.SIGHUP {
-				err = check()
-				if err != nil {
+				if err = check(); err != nil {
 					log.Error(E.Cause(err, "reload service"))
 					continue
 				}
-				// [nvpn-hotreload] 优先尝试热加载 route.rules / rule_set，不重启
-				// instance、不断已建立的 TCP/UDP 连接。失败 / 不支持的字段变化时
-				// 由用户决定走 stop+restart 路径（发 SIGTERM 然后重启）。
-				if newOptions, rErr := readConfigAndMerge(); rErr == nil && newOptions.Route != nil {
-					hotErr := instance.Router().ReloadRules(globalCtx, newOptions.Route.Rules, newOptions.Route.RuleSet)
-					if hotErr == nil {
-						log.Info("[hotreload] SIGHUP: rules reloaded without restart")
-						continue
-					}
-					log.Error(E.Cause(hotErr, "hot reload rules failed"))
-					// 不 fallback 自动 stop-restart — 让用户显式发 SIGTERM
-					continue
-				} else if rErr != nil {
+				newOptions, rErr := readConfigAndMerge()
+				if rErr != nil {
 					log.Error(E.Cause(rErr, "read config on SIGHUP"))
 					continue
 				}
-				// newOptions.Route 为 nil：当 stop-restart
+
+				// [nvpn-hotreload] diff 两份 options 决定路径
+				changes := option.DiffOptions(currentOptions, newOptions)
+
+				// 完全无变化：什么都不做
+				if changes.Nothing() {
+					log.Info("[hotreload] SIGHUP: config unchanged, no-op")
+					continue
+				}
+
+				// 仅 route 变化：尝试热加载；失败 fallback 到 stop-restart
+				if changes.OnlyRouteChanged() && newOptions.Route != nil {
+					hotErr := instance.Router().ReloadRules(globalCtx, newOptions.Route.Rules, newOptions.Route.RuleSet)
+					if hotErr == nil {
+						currentOptions = newOptions
+						log.Info("[hotreload] SIGHUP: rules reloaded without restart")
+						continue
+					}
+					log.Warn(E.Cause(hotErr, "[hotreload] hot reload failed, falling back to stop-restart"))
+					// 不 continue，下面 cancel() + Close() 走 stop-restart
+				} else {
+					// 非 route 字段变化（inbound/outbound/log/...）：直接 stop-restart
+					log.Info("[hotreload] SIGHUP: non-route fields changed, doing stop-restart")
+				}
 			}
 			cancel()
 			closeCtx, closed := context.WithCancel(context.Background())

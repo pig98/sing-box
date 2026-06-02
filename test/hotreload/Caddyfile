@@ -1,0 +1,15 @@
+:8080 {
+    log {
+        output discard
+    }
+    handle /hello {
+        respond "OK" 200
+    }
+    handle /bigfile {
+        root * /srv
+        file_server
+    }
+    handle {
+        respond "default" 200
+    }
+}

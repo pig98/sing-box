@@ -1,0 +1,12 @@
+# 排除测试用不到的大目录，缩短 docker build 上传到远程 daemon 的时间
+.git/
+.github/
+docs/
+release/
+test/cache/
+*.md
+LICENSE
+mkdocs.yml
+Dockerfile
+Dockerfile.binary
+test/hotreload/output/

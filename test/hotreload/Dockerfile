@@ -1,0 +1,48 @@
+# nvpn-hotreload PoC 测试容器
+# build context = sing-box 源码根目录
+#
+# 用法（在 dep/sing-box 内）：
+#   docker build -f test/hotreload/Dockerfile -t sb-hotreload-test .
+#   docker run --rm sb-hotreload-test
+
+# ── build stage: 编译 sing-box-nvpn ────────────────────────────────────────
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+WORKDIR /src
+
+# 缓存 go modules：先 copy go.{mod,sum}
+COPY go.mod go.sum ./
+RUN go mod download
+
+# 再 copy 全部源码
+COPY . .
+
+# 跟 PoC 时 darwin 编译用的 tags 一致
+RUN go build \
+    -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme,with_gvisor" \
+    -o /usr/local/bin/sing-box-nvpn \
+    ./cmd/sing-box/
+
+# ── test stage: 跑 caddy + sing-box + curl 自动测试 ────────────────────────
+FROM alpine:3.19
+
+RUN apk add --no-cache \
+    bash \
+    curl \
+    caddy \
+    coreutils
+
+# sing-box binary
+COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+
+# 测试用 configs + caddy 配置 + 测试脚本
+COPY test/hotreload/configs/v1.json /etc/sb/v1.json
+COPY test/hotreload/configs/v2.json /etc/sb/v2.json
+COPY test/hotreload/Caddyfile /etc/Caddyfile
+COPY test/hotreload/run-test.sh /usr/local/bin/run-test.sh
+RUN chmod +x /usr/local/bin/run-test.sh
+
+# /srv 给 caddy file_server 用（bigfile 在 run-test.sh 内 dd 生成）
+RUN mkdir -p /srv
+
+CMD ["/usr/local/bin/run-test.sh"]

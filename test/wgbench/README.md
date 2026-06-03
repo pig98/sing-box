@@ -235,6 +235,15 @@ system=true 慢/挂的根因：
 
 **memory 省的 30-40% 完全被 reload + idle CPU + 启动慢吞回去**。multi-endpoint 在两种 device 模式下都不行。
 
+#### 知识点：为什么 gVisor 模式能多 endpoint 共用 inner IP
+
+bench 里 gVisor 模式所有 endpoint 都配 `address: "10.255.255.254/8"`、没冲突；system 模式必须给每 endpoint 不同 /32。原因：
+
+- **gVisor 模式**：每个 endpoint 一个**私有 gVisor netstack**，互相看不见。三个 endpoint 各自配 `10.255.255.254` 跟"三台 VM 各自 192.168.1.1"同理 —— 没冲突。**不是 sing-box 在共用 IP，是每个 endpoint 私有持有一份地址值碰巧相同的 IP**。这是 userspace netstack 架构通用属性（lwIP / 自己写的都行），不是 gVisor 独有。
+- **system 模式**：所有 TUN device 都在 OS 同一个 network namespace 里，内核要求每 namespace 一个 IP 唯一 → 多 TUN 同 IP 直接 `EEXIST`。要绕过得用 `ip netns add` 独立 namespace 或 VRF，**不是 sing-box config 层能解的**。
+
+跟 scale 结论无关 —— gVisor 的 bottleneck 是每 endpoint 6.6 MB 内存，system 的 bottleneck 是 TUN 创建 + 调度。两种都不解决问题。
+
 ### 关键观察
 
 1. **每 endpoint ~6.6 MB**（线性扩张，4 个数据点都一致）。这是 gVisor netstack + WG device + 多个 goroutine（每 endpoint 至少 4-5 个 worker）+ Go GC overhead 摊出来的固定成本。

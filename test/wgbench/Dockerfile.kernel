@@ -1,0 +1,34 @@
+# wg-kernel-bench：内核态 WireGuard 规模 benchmark 镜像
+# build context = sing-box 源码根目录
+#
+# 用法（在 dep/sing-box 内）：
+#   docker build -f test/wgbench/Dockerfile.kernel -t sb-wgbench-kernel .
+#
+#   # 必须 --privileged，要 NET_ADMIN + 创建 wg 接口的权限
+#   docker run --rm --privileged sb-wgbench-kernel
+#
+#   # 模拟 4c/8g
+#   docker run --rm --privileged --cpus 4 --memory 8g sb-wgbench-kernel
+#
+# Host 要求：
+#   - Linux kernel >= 5.6 自带 WireGuard，或装了 wireguard-dkms
+#   - Docker Desktop 4.x+（LinuxKit kernel >= 5.10 自带 WG）OK
+#   - 容器内 ip link add type wireguard 必须能成功（自检失败会 exit 1）
+
+# ── build stage: 只编译 wg-bench-gen（kernel bench 不需要 sing-box） ──
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+# 不下载 sing-box 全部 deps，只装 generator 用到的
+COPY . .
+RUN cd test && go build \
+    -o /usr/local/bin/wg-bench-gen \
+    ./wgbench/cmd/wg-bench-gen
+
+# ── run stage ──
+FROM alpine:3.19
+RUN apk add --no-cache bash coreutils procps gawk iproute2 wireguard-tools
+COPY --from=build /usr/local/bin/wg-bench-gen /usr/local/bin/wg-bench-gen
+COPY test/wgbench/run-bench-kernel.sh /usr/local/bin/run-bench-kernel.sh
+RUN chmod +x /usr/local/bin/run-bench-kernel.sh
+CMD ["/usr/local/bin/run-bench-kernel.sh"]

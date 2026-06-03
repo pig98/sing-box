@@ -19,8 +19,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -44,6 +46,7 @@ import (
 	"github.com/sagernet/wireguard-go/conn"
 	"github.com/sagernet/wireguard-go/device"
 	wgtun "github.com/sagernet/wireguard-go/tun"
+	"golang.org/x/crypto/curve25519"
 )
 
 // serverSpec 单个 WG endpoint 的配置。
@@ -82,6 +85,62 @@ var defaultSpecs = []serverSpec{
 }
 
 const mtu = 1408
+
+// scalePrivFromIdx 跟 wg-bench-gen 的派生算法一致（sha256("wg-scale-server-{idx}")+clamp）。
+// 两边用同一个 seed schema，保证 sing-box config 的 peer pubkey 跟这里启的 server pubkey 对得上。
+// [nvpn-hotreload scale-traffic bench]
+func scalePrivFromIdx(idx int) []byte {
+	h := sha256.Sum256([]byte(fmt.Sprintf("wg-scale-server-%d", idx)))
+	h[0] &= 248
+	h[31] &= 127
+	h[31] |= 64
+	return h[:]
+}
+
+// scaleClientPubFromIdx 派生 sing-box 端 K 个 active client peer 的 pubkey。
+// 跟 wg-bench-gen 派生算法一致：client priv = sha256("scale-client-{seed}")（idx 不参与，
+// 整个 endpoint 共用一个 client identity）。但 server 端 allowed_ips 要按 peer 拆分。
+// 简化：scale 模式让 sing-box client 用 fixed seed "scale" 的 priv 当 endpoint identity，
+// 而 K 个 server 端 allowedIPs[idx] = client 的 inner IP 10.255.255.254/8（共享）。
+// 实际：因为 server 端 allowed_ips union 必须包含所有可能源 IP，每个 server 给 client
+// 单一 pubkey 配一个 /32 即可，每个 server 的 allowed_ips 跟其它 server 不冲突。
+//
+// 为了让 sing-box 路由不同 dst IP 到不同 server，给每个 server 配对应 dst 网段就行：
+//   - server-idx UDP listen :51901+idx, inner IP 10.100.idx.1/24
+//   - sing-box peer-idx allowed_ips=10.100.idx.0/24, endpoint=127.0.0.1:51901+idx
+func scaleClientPub() string {
+	h := sha256.Sum256([]byte("wg-scale-client-0"))
+	h[0] &= 248
+	h[31] &= 127
+	h[31] |= 64
+	pub, _ := curve25519.X25519(h[:], curve25519.Basepoint)
+	return base64.StdEncoding.EncodeToString(pub)
+}
+
+// makeScaleSpecs 生成 K 个 server spec，跟 wg-bench-gen 派生匹配。
+//
+// 关键：server 的 allowedIPs 是"哪些 src IP 算这个 peer 发出来的"（cryptokey routing）。
+// 客户端 sing-box 的 endpoint Address=10.255.255.254/8，所以 inner packet src=10.255.255.254。
+// 所有 K server 都得允许这个 src IP 进来，否则握手包后续 TCP 应答会被 server 丢。
+// [nvpn-hotreload scale-traffic bench]
+func makeScaleSpecs(k int) []serverSpec {
+	specs := make([]serverSpec, k)
+	clientPub := scaleClientPub()
+	clientSrc := netip.MustParsePrefix("10.255.255.254/32")
+	for i := 0; i < k; i++ {
+		priv := scalePrivFromIdx(i)
+		specs[i] = serverSpec{
+			name:           fmt.Sprintf("scale-server-%d", i),
+			privateKey:     base64.StdEncoding.EncodeToString(priv),
+			listenPort:     51901 + i,
+			innerIP:        netip.MustParseAddr(fmt.Sprintf("10.100.%d.1", i)),
+			peerPubKey:     clientPub,
+			peerAllowedIPs: []netip.Prefix{clientSrc},
+			httpPort:       8080,
+		}
+	}
+	return specs
+}
 
 // stackTun 把 gVisor netstack 包装成 wireguard-go tun.Device。
 // 模式跟 upstream golang.zx2c4.com/wireguard/tun/netstack 一致：
@@ -288,9 +347,19 @@ func (zeroReader) Read(p []byte) (int, error) {
 }
 
 func main() {
+	// -peer-count K：scale-traffic bench 模式，起 K 个 deterministic 派生 server。
+	// 默认 0 → 用 hot-reload functional 测试的 default 2 server（兼容现有测试）。
+	peerCount := flag.Int("peer-count", 0, "scale mode: spawn K deterministic-derived servers (0 = default 2 hot-reload servers)")
+	flag.Parse()
+
+	specs := defaultSpecs
+	if *peerCount > 0 {
+		specs = makeScaleSpecs(*peerCount)
+	}
+
 	// 起前先 bind 探测一下端口可用（防 docker 网络复用之类的边缘情况；
-	// 关掉后立刻被 WG bind 抢可能有 race window，但容器里只有我们一个进程要 51821/51830）。
-	for _, s := range defaultSpecs {
+	// 关掉后立刻被 WG bind 抢可能有 race window，但容器里只有我们一个进程要这些端口）。
+	for _, s := range specs {
 		l, err := net.ListenPacket("udp", net.JoinHostPort("0.0.0.0", strconv.Itoa(s.listenPort)))
 		if err != nil {
 			log.Fatalf("[%s] port %d not available: %v", s.name, s.listenPort, err)
@@ -300,7 +369,7 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var cleanups []func()
-	for _, s := range defaultSpecs {
+	for _, s := range specs {
 		stop, err := startServer(ctx, s)
 		if err != nil {
 			log.Fatalf("startServer: %v", err)
@@ -308,7 +377,7 @@ func main() {
 		cleanups = append(cleanups, stop)
 	}
 
-	log.Printf("wg-test-server ready (%d servers)", len(defaultSpecs))
+	log.Printf("wg-test-server ready (%d servers)", len(specs))
 
 	// 信号退出。
 	sig := make(chan os.Signal, 1)

@@ -1,0 +1,42 @@
+# wg-scale-traffic-bench：N peer + K active 真握手 + 持续流量 + delta reload
+# build context = sing-box 源码根目录
+#
+# 用法（dep/sing-box 内）：
+#   docker build -f test/wgbench/Dockerfile.scale-traffic -t sb-wgbench-scale .
+#   docker run --rm --cpus 4 --memory 8g sb-wgbench-scale
+#   docker run --rm -e PEERS_LIST="1000 5000" sb-wgbench-scale
+#
+# 跟 sb-wgbench 区别：
+#   sb-wgbench         —— N peer 全 dummy，测内存/启动/reload 配置面，没流量
+#   sb-wgbench-scale   —— N peer 中前 K 个真握手 + 持续 50KB/s 真流量，
+#                          测 delta reload 期间 K 个流不断 + delta path 不影响 N-K 个 idle peer
+
+# ── build stage ─────────────────────────────────────────────────────────────
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build \
+    -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme,with_gvisor" \
+    -o /usr/local/bin/sing-box-nvpn \
+    ./cmd/sing-box/
+# wg-test-server 跟 wg-bench-gen 都在 test/ module 里
+RUN cd test && go build \
+    -tags "with_gvisor" \
+    -o /usr/local/bin/wg-test-server \
+    ./hotreload/cmd/wg-test-server
+RUN cd test && go build \
+    -o /usr/local/bin/wg-bench-gen \
+    ./wgbench/cmd/wg-bench-gen
+
+# ── run stage ──────────────────────────────────────────────────────────────
+FROM alpine:3.19
+RUN apk add --no-cache bash coreutils procps gawk curl
+COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY --from=build /usr/local/bin/wg-test-server /usr/local/bin/wg-test-server
+COPY --from=build /usr/local/bin/wg-bench-gen /usr/local/bin/wg-bench-gen
+COPY test/wgbench/run-bench-scale-traffic.sh /usr/local/bin/run-bench-scale-traffic.sh
+RUN chmod +x /usr/local/bin/run-bench-scale-traffic.sh
+CMD ["/usr/local/bin/run-bench-scale-traffic.sh"]

@@ -162,7 +162,82 @@ n,setup_ms,slab_delta_mb,idle_cpu_pct,idle_delta,reload_ms,keepalive_cpu_pct,kee
 |---|---|
 | `Dockerfile` | sing-box bench 镜像（multi-stage：sing-box-nvpn + wg-bench-gen） |
 | `Dockerfile.kernel` | kernel WG bench 镜像（wireguard-tools + iproute2 + wg-bench-gen） |
-| `cmd/wg-bench-gen/main.go` | 参数化生成 sing-box JSON 或 wg-quick conf（同一份 deterministic keypair） |
-| `run-bench.sh` | sing-box bench 编排 |
+| `Dockerfile.scale-traffic` | **N peer + K active 真握手 + 持续流量 + delta reload 测试镜像** |
+| `cmd/wg-bench-gen/main.go` | 参数化生成 sing-box JSON 或 wg-quick conf（同一份 deterministic keypair）；`-active-peers K` 让前 K peer 用真 server 派生 key + 真 endpoint + route rule |
+| `run-bench.sh` | sing-box bench 编排（idle/配置/reload，无流量） |
 | `run-bench-kernel.sh` | kernel WG bench 编排 |
+| `run-bench-scale-traffic.sh` | **scale-traffic bench 编排**：每个 N 起 wg-test-server K 个、起 sing-box、K 真 curl 50KB/s、SIGHUP 走 delta path 两次、验所有 K 个流不断 |
 | `README.md` | 本文件 |
+
+---
+
+## scale-traffic bench：N peer + K 真流量 + delta reload
+
+测的核心问题：sing-box 装 N（=1k/5k/1w/5w）个 peer，其中 K=5 个真握手 + 持续真流量，
+SIGHUP 改 K peer 的 keepalive 触发 B14j delta UpdatePeers —— **那 K 个真流量会不会断？
+delta path 会不会影响其它 N-K 个 idle peer？**
+
+### 拓扑
+
+```
+wg-test-server -peer-count K：K 个独立 WG server，每个一个 gVisor netstack + http
+  server-idx: UDP :51901+idx, inner IP 10.100.idx.1/24
+  http server 在 10.100.idx.1:8080 提供 /bigfile (10MB)
+  allowed peer pubkey 都派生自 sha256("wg-scale-client-0")
+
+sing-box wg-bench endpoint：
+  K active peer: pubkey=scaleServerPub(idx), endpoint=127.0.0.1:51901+idx,
+                 allowed_ips=10.100.idx.0/24, keepalive=0
+  N-K dummy peer: pubkey=fake, endpoint=127.0.0.1:9, allowed_ips=10.0.x.y/32
+  route.rules: 10.100.0.0/16 → wg-bench
+
+curl × K（每个走一个 active peer）：
+  curl -x 127.0.0.1:7890 http://10.100.idx.1:8080/bigfile --limit-rate 50K
+```
+
+dummy peer 没有 keepalive、对应的 allowed_ips 也不会被 route 命中 → 完全 idle、不发包。
+
+### 跑
+
+```bash
+cd dep/sing-box
+docker build -f test/wgbench/Dockerfile.scale-traffic -t sb-wgbench-scale .
+docker run --rm --cpus 4 --memory 8g sb-wgbench-scale
+docker run --rm -e PEERS_LIST="1000 50000" sb-wgbench-scale
+docker run --rm -e ACTIVE_K=10 sb-wgbench-scale  # 默认 5
+```
+
+参数（环境变量）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PEERS_LIST` | `"1000 5000 10000 50000"` | N 列表 |
+| `ACTIVE_K` | `5` | 真握手 + 真流量的 peer 数 |
+| `SETTLE_SEC` | `5` | 启动后等握手稳定 |
+| `RELOAD_GAP_SEC` | `3` | SIGHUP 后让 curl 继续涨一会儿再采 bytes |
+| `CURL_RATE_KB` | `50` | 每条 curl 限速 |
+| `SB_STARTUP_TIMEOUT_SEC` | `180` | 5w peer 启动 ~12s，给充裕余量 |
+
+### 输出列
+
+```
+n,k,reload1_ms,reload2_ms,alive_after_r1,alive_after_r2
+```
+
+- `reload1_ms` / `reload2_ms`：两次 SIGHUP → "peers updated without tunnel restart" 的耗时（B14j delta path）
+- `alive_after_r1` / `alive_after_r2`：reload 后 K 条 curl 中有多少条 bytes 仍涨（`X/K` 形式，X=K 表示全活）
+
+### 4c/8g 实测（2026-06-03，M1 Mac Docker Desktop / LinuxKit kernel 5.15.0）
+
+```
+n,k,reload1_ms,reload2_ms,alive_after_r1,alive_after_r2
+1000,5,31,32,5/5,5/5
+5000,5,129,132,5/5,5/5
+10000,5,232,233,5/5,5/5
+50000,5,1290,1232,5/5,5/5
+```
+
+**结论**：
+- **5w peer × 5 个真流量 × delta reload 期间全部存活**。B14j delta path 不影响活跃 session。
+- reload 时间跟纯 idle bench 一致（5w 1.3 s）—— K=5 个 peer 在 IPC 里只是 5 行 update_only=true 块，开销跟 dummy IpcSet 量级一样
+- N-K 个 idle peer 没受任何影响（这次没直接验，但 delta IPC 里根本不提它们，wireguard-go 不会触它们的状态）

@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -82,8 +83,14 @@ type logJSON struct {
 	Timestamp bool   `json:"timestamp"`
 }
 
+type routeRuleJSON struct {
+	IPCidr   []string `json:"ip_cidr"`
+	Outbound string   `json:"outbound"`
+}
+
 type routeJSON struct {
-	Final string `json:"final"`
+	Final string          `json:"final"`
+	Rules []routeRuleJSON `json:"rules,omitempty"`
 }
 
 type configJSON struct {
@@ -117,20 +124,40 @@ func generatePeers(seed string, n, keepalive int) []peerSpec {
 	return specs
 }
 
-func writeSingbox(out string, clientPrivB64 string, peers []peerSpec) error {
+func writeSingbox(out string, clientPrivB64 string, peers []peerSpec, scaleMode bool) error {
 	peerObjs := make([]peerJSON, len(peers))
 	for i, p := range peers {
+		// 默认 dummy peer endpoint = 127.0.0.1:9（UDP discard）
+		addr, port := "127.0.0.1", 9
+		// scale mode 下 active peer 的 endpoint 已经在 peerSpec.Endpoint 里
+		if p.Endpoint != "127.0.0.1:9" && p.Endpoint != "" {
+			// "host:port" 拆出来
+			for j := len(p.Endpoint) - 1; j >= 0; j-- {
+				if p.Endpoint[j] == ':' {
+					addr = p.Endpoint[:j]
+					portN, _ := strconv.Atoi(p.Endpoint[j+1:])
+					port = portN
+					break
+				}
+			}
+		}
 		peerObjs[i] = peerJSON{
 			PublicKey:                   p.PublicKeyB64,
-			Address:                     "127.0.0.1",
-			Port:                        9,
+			Address:                     addr,
+			Port:                        port,
 			AllowedIPs:                  []string{p.AllowedIP},
 			PersistentKeepaliveInterval: p.Keepalive,
 		}
 	}
+	route := routeJSON{Final: "direct"}
+	if scaleMode {
+		// 把发到 10.100.0.0/16 的流量（curl → server-K 的 inner IP）路由到 wg-bench endpoint
+		route.Rules = []routeRuleJSON{
+			{IPCidr: []string{"10.100.0.0/16"}, Outbound: "wg-bench"},
+		}
+	}
 	cfg := configJSON{
 		// info 级别——bench 需要 "sing-box started" 这行（INFO 级）作 ready 标记。
-		// idle 状态 sing-box 启动后不打周期日志，CPU 开销可忽略。
 		Log: logJSON{Level: "info", Timestamp: true},
 		Inbounds: []inboundJSON{
 			{Type: "mixed", Tag: "in", Listen: "127.0.0.1", ListenPort: 7890},
@@ -146,7 +173,7 @@ func writeSingbox(out string, clientPrivB64 string, peers []peerSpec) error {
 			Address:    []string{"10.255.255.254/8"},
 			Peers:      peerObjs,
 		}},
-		Route: routeJSON{Final: "direct"},
+		Route: route,
 	}
 	f, err := os.Create(out)
 	if err != nil {
@@ -181,27 +208,75 @@ func writeWGQuick(out string, clientPrivB64 string, peers []peerSpec) error {
 	return nil
 }
 
+// scaleClientPriv 跟 wg-test-server 用同一份派生（"wg-scale-client-0"），保证 server 端
+// allowed peer pubkey 跟我们这边 client identity 对得上。
+// [nvpn-hotreload scale-traffic bench]
+func scaleClientPriv() []byte {
+	h := sha256.Sum256([]byte("wg-scale-client-0"))
+	h[0] &= 248
+	h[31] &= 127
+	h[31] |= 64
+	return h[:]
+}
+
+// scaleServerPub 跟 wg-test-server 的 scalePrivFromIdx 派生一致。
+// idx ∈ [0, K) 对应 server-idx 的 pubkey。
+// [nvpn-hotreload scale-traffic bench]
+func scaleServerPub(idx int) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("wg-scale-server-%d", idx)))
+	h[0] &= 248
+	h[31] &= 127
+	h[31] |= 64
+	return base64.StdEncoding.EncodeToString(pubFromPriv(h[:]))
+}
+
 func main() {
 	n := flag.Int("n", 100, "number of peers")
 	seed := flag.String("seed", "bench", "seed for deterministic key derivation")
 	keepalive := flag.Int("keepalive", 0, "persistent_keepalive_interval (s), 0 = disabled")
 	format := flag.String("format", "singbox", "output format: singbox | wgquick")
 	out := flag.String("out", "config.json", "output file path")
+	activePeers := flag.Int("active-peers", 0,
+		"scale-traffic mode: first K peers use real server keys (must match wg-test-server -peer-count K), get real endpoint=127.0.0.1:(51901+idx) + allowed_ips=10.100.idx.0/24 + route rule 10.100.0.0/16→wg endpoint; remaining N-K peers are dummies")
+	keepaliveActive := flag.Int("keepalive-active", -1,
+		"scale-traffic mode: keepalive override for the first K active peers; -1 = use -keepalive value")
 	flag.Parse()
 
 	if *n < 1 || *n > 5_000_000 {
 		fmt.Fprintf(os.Stderr, "n out of range: %d\n", *n)
 		os.Exit(2)
 	}
+	if *activePeers < 0 || *activePeers > *n {
+		fmt.Fprintf(os.Stderr, "active-peers out of range: %d (must be 0..%d)\n", *activePeers, *n)
+		os.Exit(2)
+	}
 
-	clientPriv := privFromSeed(*seed+"-client", 0)
+	// scale 模式 client 用固定派生 priv；非 scale 模式（active-peers=0）保持原 seed 派生
+	var clientPriv []byte
+	if *activePeers > 0 {
+		clientPriv = scaleClientPriv()
+	} else {
+		clientPriv = privFromSeed(*seed+"-client", 0)
+	}
 	clientPrivB64 := base64.StdEncoding.EncodeToString(clientPriv)
 	peers := generatePeers(*seed, *n, *keepalive)
+
+	// 重写前 K 个 peer 为 active（指向真 server）
+	kaActive := *keepalive
+	if *keepaliveActive >= 0 {
+		kaActive = *keepaliveActive
+	}
+	for i := 0; i < *activePeers; i++ {
+		peers[i].PublicKeyB64 = scaleServerPub(i)
+		peers[i].Endpoint = fmt.Sprintf("127.0.0.1:%d", 51901+i)
+		peers[i].AllowedIP = fmt.Sprintf("10.100.%d.0/24", i)
+		peers[i].Keepalive = kaActive
+	}
 
 	var err error
 	switch *format {
 	case "singbox":
-		err = writeSingbox(*out, clientPrivB64, peers)
+		err = writeSingbox(*out, clientPrivB64, peers, *activePeers > 0)
 	case "wgquick":
 		err = writeWGQuick(*out, clientPrivB64, peers)
 	default:
@@ -212,6 +287,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "write %s: %v\n", *out, err)
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "generated format=%s n=%d keepalive=%d → %s\n", *format, *n, *keepalive, *out)
+	fmt.Fprintf(os.Stderr, "generated format=%s n=%d active=%d keepalive=%d → %s\n",
+		*format, *n, *activePeers, *keepalive, *out)
 }
 

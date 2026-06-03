@@ -9,7 +9,7 @@
 
 ## 一键运行
 
-### 功能测试（57 用例）
+### 功能测试（61 用例）
 
 ```bash
 # 在 dep/sing-box 目录下
@@ -50,7 +50,7 @@ docker run --rm -e MODE=both sb-hotreload-race
 | T8/T8b | outbound hot-add（v3 加 direct-alt）→ PID 不变 + clash-api 见新 outbound |
 | T9/T9b/T9c | process_name 规则 reload（按需起 processSearcher） |
 | T10/T10b | inline rule_set 引用 reload 后真生效 |
-| T11/T11b | dns.servers 变化触发 stop-restart（CanHotReload=false） |
+| **T11/T11b** | dns.servers 变化也走 hot-reload（不再 stop-restart） |
 | T12/T12b/T12c | dns.rules 变化走 hot-reload + 日志 + route 规则保留 |
 | T13/T13b | dns.rules 清空也是 hot-reload |
 | T14/T14b | logical OR + 跨 rule_set 嵌套引用 reload 后生效 |
@@ -59,13 +59,17 @@ docker run --rm -e MODE=both sb-hotreload-race
 | **T17/T17b/T17c** | **outbound hot-remove**（v11→v12 删 direct-alt）：PID 不变 + 长连接（走 direct）保活 + clash-api 不见 direct-alt |
 | **T18/T18b/T18c** | **inbound hot-add**（v12→v13 加 mixed-in-secondary on :7891）：PID 不变 + 长连接（走 :7890）保活 + 新 :7891 可服务 |
 | **T19/T19b/T19c** | **inbound hot-remove**（v13→v12 删 :7891）：PID 不变 + 长连接（走 :7890）保活 + :7891 已关闭 |
-| **T22/T22b** | **WireGuard endpoint hot-add**（v12→v15 加 wg-A）→ PID 不变 + clash-api 见 wg-A |
-| **T23/T23b** | **WG peer 同 pub_key 改 endpoint 地址**（v15→v16）→ UpdatePeers 快路径 |
+| **T22/T22b/T22d** | **WG endpoint hot-add**（v12→v15 加 wg-A）→ PID 不变 + clash-api 见 wg-A + **数据面真握手成功**（curl → wg-A → server-A 200） |
+| **T23/T23b** | **WG peer 加 persistent_keepalive_interval**（v15→v16）→ UpdatePeers 快路径 |
 | **T24/T24b** | **WG peer allowed_ips union 扩大**（v16→v17 加新网段）→ UpdatePeers 失败 → fallback recreate |
-| **T25/T25b** | **WG 多 peer 状态改 peer endpoint 地址**（v17→v18）→ UpdatePeers 快路径 |
-| **T26/T26b/T26c** | **添加第二个 WG endpoint**（v18→v19 加 wg-B）→ endpoint hot-add，wg-A 不受影响 |
-| **T27/T27b** | **删除 wg-B**（v19→v18）→ endpoint hot-remove |
+| **T25/T25b** | **WG 多 peer 改 peer2 endpoint 地址**（v17→v18）→ UpdatePeers 快路径 |
+| **T26/T26b/T26c/T26d/T26e** | **添加第二个 WG endpoint**（v18→v19 加 wg-B）→ endpoint hot-add，**wg-A 长连接不断 + 新 wg-B 真打通** |
+| **T27/T27b/T27d** | **删除 wg-B**（v19→v18）→ endpoint hot-remove，**wg-A 长连接不断** |
 | **T28/T28b/T28c** | **修改 WG 非 peers 字段（mtu）**（v18→v20）→ 直接 Endpoint.Create 全量替换 |
+
+> **WG 数据面测试**靠 `cmd/wg-test-server/` 提供真正的 server 端（gVisor 用户态栈
+> 终结 WG，netstack 上跑 HTTP server）。T22d/T26d/T26e/T27d 都走真握手 + 真流量，
+> 不是 mock。
 
 ### 压力 (`run-stress.sh`)
 
@@ -85,16 +89,24 @@ docker run --rm -e MODE=both sb-hotreload-race
 ```
 ┌─ 容器 ─────────────────────────────────────────────────────────┐
 │                                                                 │
-│  Caddy (upstream)                                              │
+│  Caddy (upstream HTTP，宿主机网卡)                              │
 │    :8080 /hello   → "OK"                                       │
 │    :8080 /bigfile → 10MB file_server (用于长连接测试)            │
 │                                                                 │
+│  wg-test-server (gVisor netstack-backed WireGuard server)      │
+│    server-A: UDP :51821 ↔ http 10.10.0.1:8080 (in-tunnel)      │
+│    server-B: UDP :51830 ↔ http 10.20.0.1:8080 (in-tunnel)      │
+│    用于 T22d/T26d/T26e/T27d 数据面真握手 + 真流量验证            │
+│                                                                 │
 │  sing-box-nvpn (proxy)                                         │
 │    :7890 mixed inbound (T18 期间还会临时加 :7891)               │
-│    config swap v1..v13 触发各种路径                              │
+│    v15+ endpoints wg-A/wg-B 对接 wg-test-server                │
+│    config swap v1..v20 触发各种路径                              │
 │                                                                 │
 │  curl (client)                                                  │
-│    -x 127.0.0.1:7890 http://upstream.local:8080/...            │
+│    -x 127.0.0.1:7890 http://upstream.local:8080/...  (普通)    │
+│    -x 127.0.0.1:7890 http://10.10.0.1:8080/...       (走 wg-A) │
+│    -x 127.0.0.1:7890 http://10.20.0.1:8080/...       (走 wg-B) │
 │                                                                 │
 │  /etc/hosts: upstream.local → 127.0.0.1                        │
 │                                                                 │
@@ -105,10 +117,11 @@ docker run --rm -e MODE=both sb-hotreload-race
 
 | 文件 | 内容 |
 |---|---|
-| `Dockerfile` | 功能测试镜像（multi-stage：golang:1.25-alpine → alpine:3.19） |
+| `Dockerfile` | 功能测试镜像（multi-stage：golang:1.25-alpine → alpine:3.19；同时编译 sing-box-nvpn + wg-test-server） |
 | `Dockerfile.race` | 压力测试镜像（`go build -race` + entrypoint dispatcher） |
 | `entrypoint.sh` | MODE=test\|stress\|both 分发到对应脚本 |
 | `Caddyfile` | upstream HTTP server，提供 /hello 和 /bigfile |
+| `cmd/wg-test-server/main.go` | hot-reload 数据面测试用的内嵌 userspace WG server（gVisor netstack + http server） |
 | `configs/v1.json` | 初始 config（无规则） |
 | `configs/v2.json` | + domain block 规则 |
 | `configs/v3.json` | + 新 outbound `direct-alt`（**v2 起走 hot-add**，不再 stop-restart） |
@@ -122,13 +135,13 @@ docker run --rm -e MODE=both sb-hotreload-race
 | `configs/v11.json` | + direct-extra outbound（T16 outbound hot-add） |
 | `configs/v12.json` | v11 - direct-alt outbound（T17 outbound hot-remove） |
 | `configs/v13.json` | v12 + mixed-in-secondary inbound on :7891（T18 inbound hot-add） |
-| `configs/v15.json` | v12 + 1 WG endpoint wg-A 1 peer，allowed_ips=10.10.0.0/24（T22） |
-| `configs/v16.json` | v15 但 wg-A peer 端口换（T23 UpdatePeers 快路径） |
+| `configs/v15.json` | v12 + wg-A endpoint（peer 指 wg-test-server :51821）+ route rule 10.10.0.0/24→wg-A（T22d 数据面） |
+| `configs/v16.json` | v15 但 wg-A peer 加 `persistent_keepalive_interval=25`（T23 UpdatePeers 快路径，端口不变保数据面） |
 | `configs/v17.json` | v16 加第二个 peer + allowed_ips union 扩大（T24 fallback recreate） |
 | `configs/v18.json` | v17 但 peer2 端口换（T25 UpdatePeers） |
-| `configs/v19.json` | v18 + 第二个 WG endpoint wg-B（T26 endpoint hot-add） |
+| `configs/v19.json` | v18 + wg-B endpoint（peer 指 wg-test-server :51830）+ route rule 10.20.0.0/24→wg-B（T26 endpoint hot-add） |
 | `configs/v20.json` | v18 + wg-A mtu=1380（T28 非 peers 字段变 → 全量替换） |
-| `run-test.sh` | 36 个功能 case |
+| `run-test.sh` | 61 个功能 case（含 4 个 WG 数据面：T22d/T26d/T26e/T27d） |
 | `run-stress.sh` | 高并发 + 高频 SIGHUP + outbound add/remove rotation，6 项检查 |
 
 ## 与上游 sing-box 测试的差异

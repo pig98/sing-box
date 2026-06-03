@@ -14,9 +14,16 @@ RUN CGO_ENABLED=1 go build \
     -o /usr/local/bin/sing-box-nvpn \
     ./cmd/sing-box/
 
+# wg-test-server：数据面测试用的内嵌 WG server（仅 functional/both 模式起，stress 不起）。
+RUN cd test && go build \
+    -tags "with_gvisor" \
+    -o /usr/local/bin/wg-test-server \
+    ./hotreload/cmd/wg-test-server
+
 FROM alpine:3.19
 RUN apk add --no-cache bash curl caddy coreutils
 COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY --from=build /usr/local/bin/wg-test-server /usr/local/bin/wg-test-server
 COPY test/hotreload/configs/v1.json /etc/sb/v1.json
 COPY test/hotreload/configs/v2.json /etc/sb/v2.json
 COPY test/hotreload/configs/v3.json /etc/sb/v3.json

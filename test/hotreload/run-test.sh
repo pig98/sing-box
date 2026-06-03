@@ -35,6 +35,20 @@ sleep 0.5
 # /etc/hosts 加 upstream.local → 127.0.0.1，让 sing-box 按 domain 规则匹配
 echo "127.0.0.1 upstream.local" >> /etc/hosts
 
+# 启动 wg-test-server：T22d/T26d/T26e/T27d 用它做真握手 + 数据面验证
+# server-A: UDP :51821, HTTP on 10.10.0.1:8080
+# server-B: UDP :51830, HTTP on 10.20.0.1:8080
+info "启动 wg-test-server（gVisor netstack-backed WireGuard server）"
+/usr/local/bin/wg-test-server > /tmp/wg-test-server.log 2>&1 &
+WG_SRV_PID=$!
+sleep 1
+if ! kill -0 $WG_SRV_PID 2>/dev/null; then
+    fail "wg-test-server 启动失败"
+    cat /tmp/wg-test-server.log
+    exit 1
+fi
+info "wg-test-server PID=$WG_SRV_PID"
+
 info "启动 sing-box-nvpn with v1 (无 block 规则)"
 cp /etc/sb/v1.json $ACTIVE_CFG
 sing-box-nvpn run -c $ACTIVE_CFG > $SB_LOG 2>&1 &
@@ -542,9 +556,21 @@ else
     fail "T22b clash-api 看不到 wg-A"
 fi
 
-# ── T23: wg peer 同 public_key，仅 endpoint 地址变（UpdatePeers 快路径） ──
+# T22d: 数据面真打通——curl 走 sing-box → wg-A 出口 → 10.10.0.1:8080/hello → 200
+# 验证：握手真完成、netstack 双向通、wg-test-server 的 http server 回了 "OK"
+# 注意 sing-box 启动 wg-A 后 wireguard-go 需要 1-2s 完成首次握手，所以 sleep 2 在 T22 已经做过了
+RESULT_T22D=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://10.10.0.1:8080/hello 2>/dev/null)
+if [ "$RESULT_T22D" = "200" ]; then
+    pass "T22d 数据面：curl → wg-A → server-A:10.10.0.1:8080 → 200（WG 握手 + netstack 双向都通）"
+else
+    fail "T22d 数据面失败：HTTP=$RESULT_T22D（wg-test-server 没回，或握手未完成）"
+    grep -i "wireguard\|wg-A\|handshake" $SB_LOG | tail -5
+fi
 
-info "[T23] 切到 v16（wg-A peer 同 pub_key、port 改 51820→51821）：UpdatePeers 快路径"
+# ── T23: wg peer 同 public_key + endpoint 不变，仅加 persistent_keepalive（UpdatePeers 快路径） ──
+
+info "[T23] 切到 v16（wg-A peer 加 persistent_keepalive_interval=25s）：UpdatePeers 快路径"
 PRE_T23_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
 cp /etc/sb/v16.json $ACTIVE_CFG
 kill -HUP $POST_T22_PID
@@ -604,6 +630,27 @@ else
 fi
 
 # ── T26: 添加第二个 wg endpoint (wg-B) → endpoint hot-add ─────────────
+#
+# 数据面：在 v18 状态下先起一个长连接走 wg-A，跨过 v18→v19→v18（T26+T27）reload
+# 不断；同时 v19 状态下 curl 走 wg-B 真打通。这是用户在 PR 里要求的核心场景：
+#   "老 peer 的流量不断、新 peer 可用"
+
+# T25 之后 wg-A 已经稳了（T24 fallback recreate 完成、handshake 已重建）
+# 启动 wg-A 长连接 bigfile 下载（限速 50KB/s ≈ 200s）—— 它要跨越 T26/T27 两次 reload
+info "[T26 setup] 起 wg-A 长连接 curl（走 wg-A → server-A:/bigfile，限速 50K）"
+WG_LONGCONN_OUT=/tmp/wg-longconn.out
+rm -f $WG_LONGCONN_OUT
+( curl -s --max-time 30 --limit-rate 50K \
+       -x 127.0.0.1:7890 http://10.10.0.1:8080/bigfile \
+       -o $WG_LONGCONN_OUT 2> /tmp/wg-curl-longconn.err ) &
+WG_LONG_PID=$!
+sleep 1.5
+WG_BYTES_BEFORE=$(stat -c %s $WG_LONGCONN_OUT 2>/dev/null || echo 0)
+info "wg-A 长连接已下载 $WG_BYTES_BEFORE bytes (应该 > 0)"
+if [ "$WG_BYTES_BEFORE" = "0" ]; then
+    fail "T26 setup 失败：wg-A 长连接没启动，后面 T26d/T27d 无法测"
+    cat /tmp/wg-curl-longconn.err
+fi
 
 info "[T26] 切到 v19（加 wg-B endpoint）：第二个 endpoint hot-add"
 PRE_T26_PID=$POST_T25_PID
@@ -628,6 +675,26 @@ else
     fail "T26c wg-A 居然不见了"
 fi
 
+# T26d: 数据面——wg-A 长连接在 v18→v19 reload 期间没断
+# 检查方式：reload 后 sleep 1s，看下载字节数仍在增长
+WG_BYTES_T26D_1=$(stat -c %s $WG_LONGCONN_OUT 2>/dev/null || echo 0)
+sleep 1
+WG_BYTES_T26D_2=$(stat -c %s $WG_LONGCONN_OUT 2>/dev/null || echo 0)
+if [ "$WG_BYTES_T26D_2" -gt "$WG_BYTES_T26D_1" ]; then
+    pass "T26d 数据面：wg-A 长连接在 wg-B hot-add 期间没断（${WG_BYTES_T26D_1}→${WG_BYTES_T26D_2} bytes）"
+else
+    fail "T26d wg-A 长连接停了（${WG_BYTES_T26D_1}→${WG_BYTES_T26D_2} bytes，应该增长）"
+fi
+
+# T26e: 数据面——新加的 wg-B 真打通
+RESULT_T26E=$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://10.20.0.1:8080/hello 2>/dev/null)
+if [ "$RESULT_T26E" = "200" ]; then
+    pass "T26e 数据面：新加的 wg-B 端到端通（curl → wg-B → server-B:10.20.0.1:8080 → 200）"
+else
+    fail "T26e wg-B 数据面没通（HTTP=$RESULT_T26E）"
+fi
+
 # ── T27: 删除 wg-B → endpoint hot-remove ───────────────────────────────
 
 info "[T27] 切回 v18（删 wg-B）：endpoint hot-remove"
@@ -645,6 +712,19 @@ if ! curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-B 2>/dev/null | grep 
 else
     fail "T27b wg-B 仍可查到"
 fi
+
+# T27d: 数据面——wg-A 长连接在 v19→v18 reload 期间没断
+WG_BYTES_T27D_1=$(stat -c %s $WG_LONGCONN_OUT 2>/dev/null || echo 0)
+sleep 1
+WG_BYTES_T27D_2=$(stat -c %s $WG_LONGCONN_OUT 2>/dev/null || echo 0)
+if [ "$WG_BYTES_T27D_2" -gt "$WG_BYTES_T27D_1" ]; then
+    pass "T27d 数据面：wg-A 长连接在 wg-B hot-remove 期间没断（${WG_BYTES_T27D_1}→${WG_BYTES_T27D_2} bytes）"
+else
+    fail "T27d wg-A 长连接停了（${WG_BYTES_T27D_1}→${WG_BYTES_T27D_2} bytes）"
+fi
+# wg-A 长连接收尾——后面 T28 会全量替换 wg-A，长连接必断，所以这里就停掉
+kill $WG_LONG_PID 2>/dev/null
+wait $WG_LONG_PID 2>/dev/null
 
 # ── T28: modify wg-A 非 peers 字段（mtu）→ wireguardOnlyPeersChanged=false → 直接 Create-replace ──
 
@@ -678,8 +758,10 @@ NEW_SB_PID=$POST_T28_PID
 
 info "清理..."
 kill $LONG_PID 2>/dev/null
+kill $WG_LONG_PID 2>/dev/null
 kill $NEW_SB_PID 2>/dev/null
 kill $CADDY_PID 2>/dev/null
+kill $WG_SRV_PID 2>/dev/null
 wait 2>/dev/null
 
 echo ""

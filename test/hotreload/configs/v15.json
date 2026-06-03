@@ -22,9 +22,9 @@
       "address": ["10.10.0.2/32"],
       "peers": [
         {
-          "public_key": "RJtUE9DqGzfYJEdYf4dgQT4PYIyiNDFJZxXNYhYI3kk=",
+          "public_key": "RKj602wBiFSILQKiuLHe9QWeE9uL1Md4IF4DPcmWoDM=",
           "address": "127.0.0.1",
-          "port": 51820,
+          "port": 51821,
           "allowed_ips": ["10.10.0.0/24"]
         }
       ]
@@ -32,6 +32,8 @@
   ],
   "route": {
     "final": "direct",
-    "rules": []
+    "rules": [
+      { "ip_cidr": ["10.10.0.0/24"], "outbound": "wg-A" }
+    ]
   }
 }

@@ -22,10 +22,11 @@
       "address": ["10.10.0.2/32"],
       "peers": [
         {
-          "public_key": "RJtUE9DqGzfYJEdYf4dgQT4PYIyiNDFJZxXNYhYI3kk=",
+          "public_key": "RKj602wBiFSILQKiuLHe9QWeE9uL1Md4IF4DPcmWoDM=",
           "address": "127.0.0.1",
           "port": 51821,
-          "allowed_ips": ["10.10.0.0/24"]
+          "allowed_ips": ["10.10.0.0/24"],
+          "persistent_keepalive_interval": 25
         },
         {
           "public_key": "qKLAyEBgUQ8XW+jbAvB5tQePtCDXM07PWyEHX9OdNH0=",
@@ -43,16 +44,20 @@
       "address": ["10.20.0.2/32"],
       "peers": [
         {
-          "public_key": "T8MeNz3eHvKt0Z3iqB5dGqNn8RY9HxYjvYnFhUk7xEY=",
+          "public_key": "9Q55gOkUbK1/zFpJU+dOwG9BGmYRC8VL5OE3yWkUPyE=",
           "address": "127.0.0.1",
           "port": 51830,
-          "allowed_ips": ["10.20.0.0/24"]
+          "allowed_ips": ["10.20.0.0/24"],
+          "persistent_keepalive_interval": 25
         }
       ]
     }
   ],
   "route": {
     "final": "direct",
-    "rules": []
+    "rules": [
+      { "ip_cidr": ["10.10.0.0/24"], "outbound": "wg-A" },
+      { "ip_cidr": ["10.20.0.0/24"], "outbound": "wg-B" }
+    ]
   }
 }

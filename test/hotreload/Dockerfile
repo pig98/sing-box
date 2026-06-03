@@ -23,6 +23,13 @@ RUN go build \
     -o /usr/local/bin/sing-box-nvpn \
     ./cmd/sing-box/
 
+# wg-test-server 是 hot-reload 数据面测试用的内嵌 WG server（gVisor 用户态栈）
+# 跟 sing-box 主模块分属不同 go.mod（test/ 是独立 module），所以 cd 进 test/ 编。
+RUN cd test && go build \
+    -tags "with_gvisor" \
+    -o /usr/local/bin/wg-test-server \
+    ./hotreload/cmd/wg-test-server
+
 # ── test stage: 跑 caddy + sing-box + curl 自动测试 ────────────────────────
 FROM alpine:3.19
 
@@ -34,6 +41,7 @@ RUN apk add --no-cache \
 
 # sing-box binary
 COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY --from=build /usr/local/bin/wg-test-server /usr/local/bin/wg-test-server
 
 # 测试用 configs + caddy 配置 + 测试脚本
 COPY test/hotreload/configs/v1.json /etc/sb/v1.json

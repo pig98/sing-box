@@ -241,3 +241,21 @@ n,k,reload1_ms,reload2_ms,alive_after_r1,alive_after_r2
 - **5w peer × 5 个真流量 × delta reload 期间全部存活**。B14j delta path 不影响活跃 session。
 - reload 时间跟纯 idle bench 一致（5w 1.3 s）—— K=5 个 peer 在 IPC 里只是 5 行 update_only=true 块，开销跟 dummy IpcSet 量级一样
 - N-K 个 idle peer 没受任何影响（这次没直接验，但 delta IPC 里根本不提它们，wireguard-go 不会触它们的状态）
+
+---
+
+## 部署选型决策（综合三档 bench 数据）
+
+详细的决策矩阵 + 何时该切 kernel WG 的触发条件 + 迁移路径，看设计文档
+**`docs/sing-box-hot-reload.md` §15.7 对比小结 + 部署选型决策**。
+
+简短结论（2026-06，B14j delta path 之后）：
+
+| 场景 | 推荐 |
+|---|---|
+| 客户端 / 中小 server（< 5K active peer，< 1 Gbps） | **sing-box wireguard-go**（B14j 之后 reload 跟 kernel 1.6x 量级，跨平台 + 无特权 + 内存够） |
+| 大规模 server（> 5K active peer，或 > 1 Gbps，或严格内存预算） | **kernel WG**（内存 20-70x 优势 + 高并发握手 + 高吞吐） |
+| 已存在 kernel WG 部署、需要 sing-box 做路由/观测 | **混合**：kernel WG 接 UDP + sing-box `tun` inbound 接管 wg0 接口 |
+
+**nvpn 当下用 sing-box**：客户端为主，多 endpoint 分流也撑得住，远未触及 wireguard-go 的容量上限。
+将来如果服务端规模做大、active peer 数 > 5K，按 §15.7 迁移路径切 kernel（不需要改 sing-box 主体代码）。

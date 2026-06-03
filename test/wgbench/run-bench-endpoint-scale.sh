@@ -17,7 +17,15 @@ ENDPOINTS_LIST=${ENDPOINTS_LIST:-"100 500 1000 2000 5000 10000 50000"}
 SETTLE_SEC=${SETTLE_SEC:-3}
 CPU_SAMPLE_SEC=${CPU_SAMPLE_SEC:-5}
 RELOAD_TIMEOUT_SEC=${RELOAD_TIMEOUT_SEC:-300}
-SB_STARTUP_TIMEOUT_SEC=${SB_STARTUP_TIMEOUT_SEC:-600}  # 5w endpoint 启动会很慢，先给充裕余量
+SB_STARTUP_TIMEOUT_SEC=${SB_STARTUP_TIMEOUT_SEC:-600}
+# ENDPOINT_SYSTEM=true → 每个 endpoint 用 OS TUN device（system=true），
+# 跳 gVisor。要求 docker --privileged + sing-box 编译时去掉 with_gvisor tag。
+ENDPOINT_SYSTEM=${ENDPOINT_SYSTEM:-false}
+
+GEN_EXTRA_FLAGS=""
+if [ "$ENDPOINT_SYSTEM" = "true" ]; then
+    GEN_EXTRA_FLAGS="-endpoint-system"
+fi
 
 ACTIVE_CFG=/tmp/active.json
 SB_LOG=/tmp/sb.log
@@ -68,8 +76,8 @@ run_one() {
 
     # v1: N endpoint，无 keepalive，无 mtu（默认 1408）
     # v2: 跟 v1 一样但 mtu=1380，触发每个 endpoint 走 Endpoint.Create 全量重建
-    "$GEN_BIN" -endpoints "$n" -seed "epscale-$n" -out /tmp/v1.json 2>/dev/null
-    "$GEN_BIN" -endpoints "$n" -seed "epscale-$n" -endpoint-mtu 1380 -out /tmp/v2.json 2>/dev/null
+    "$GEN_BIN" -endpoints "$n" -seed "epscale-$n" $GEN_EXTRA_FLAGS -out /tmp/v1.json 2>/dev/null
+    "$GEN_BIN" -endpoints "$n" -seed "epscale-$n" $GEN_EXTRA_FLAGS -endpoint-mtu 1380 -out /tmp/v2.json 2>/dev/null
 
     cp /tmp/v1.json "$ACTIVE_CFG"
     : > "$SB_LOG"
@@ -140,6 +148,11 @@ run_one() {
 
 yellow "wg-endpoint-scale-bench: endpoints in [$ENDPOINTS_LIST]"
 yellow "settle=$SETTLE_SEC cpu_window=$CPU_SAMPLE_SEC startup_timeout=$SB_STARTUP_TIMEOUT_SEC reload_timeout=$RELOAD_TIMEOUT_SEC"
+if [ "$ENDPOINT_SYSTEM" = "true" ]; then
+    yellow "mode=system (TUN per endpoint，no gVisor build expected)"
+else
+    yellow "mode=gvisor (system=false，gVisor netstack per endpoint)"
+fi
 echo
 echo "n_endpoints,startup_ms,rss_mb,idle_cpu_pct,reload_ms"
 

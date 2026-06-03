@@ -1,0 +1,40 @@
+# wg-endpoint-scale-bench (system=true / no gVisor build) ：
+#   sing-box-nvpn 编译时**不带** with_gvisor tag → endpoint system=true 走 pure
+#   newSystemDevice（真 OS TUN，没有 gVisor stack 叠加）。
+#
+# 跟 Dockerfile.endpoint-scale（with_gvisor + system=false）的对比，能量化 gVisor
+# stack 每 endpoint 的内存成本。
+#
+# 用法（dep/sing-box 内，必须 --privileged 让 sing-box 创 TUN）：
+#   docker build -f test/wgbench/Dockerfile.endpoint-scale-system -t sb-wgbench-epsys .
+#   docker run --rm --privileged --cpus 4 --memory 8g sb-wgbench-epsys
+#   docker run --rm --privileged -e ENDPOINTS_LIST="100 1000" sb-wgbench-epsys
+
+# ── build stage：sing-box 不带 with_gvisor ────────────────────────────────
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# 注意：去掉 with_gvisor。其它 tag 维持。这样 tun.WithGVisor = false，
+# wireguard endpoint with system=true 走 pure newSystemDevice（不叠加 gVisor stack）。
+RUN go build \
+    -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme" \
+    -o /usr/local/bin/sing-box-nvpn \
+    ./cmd/sing-box/
+RUN cd test && go build \
+    -o /usr/local/bin/wg-bench-gen \
+    ./wgbench/cmd/wg-bench-gen
+
+# ── run stage ──────────────────────────────────────────────────────────────
+FROM alpine:3.19
+RUN apk add --no-cache bash coreutils procps gawk iproute2
+COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY --from=build /usr/local/bin/wg-bench-gen /usr/local/bin/wg-bench-gen
+COPY test/wgbench/run-bench-endpoint-scale.sh /usr/local/bin/run-bench-endpoint-scale.sh
+RUN chmod +x /usr/local/bin/run-bench-endpoint-scale.sh
+# 强制 system 模式
+ENV ENDPOINT_SYSTEM=true
+# ulimit -n 提到很高（每个 TUN device 是一个 fd）
+CMD ["sh", "-c", "ulimit -n 1048576; /usr/local/bin/run-bench-endpoint-scale.sh"]

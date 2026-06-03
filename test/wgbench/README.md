@@ -212,6 +212,29 @@ n_endpoints,startup_ms,rss_mb,idle_cpu_pct,reload_ms
 
 reload 测的是 v1→v2 改 mtu（每个 endpoint 走 `Endpoint.Create` 全量重建），所以 reload 是 N × per-endpoint-recreate 成本，跟 B14j peer-level delta 无关。
 
+#### system=true（no gVisor build）对比
+
+试过去掉 gVisor stack、改用 OS TUN device（`Dockerfile.endpoint-scale-system`：sing-box 不带 `with_gvisor` 编译 + config `system=true`）。**memory 省一点，其它全砍下来**：
+
+```
+mode         | n=100         | n=500         | n=1000
+-------------|---------------|---------------|------------------
+gVisor RSS   | 683 MB        | 3329 MB       | 6737 MB
+system RSS   | 442 MB (-35%) | 2588 MB (-22%)| OOM @ 7.8 GB
+gVisor idle  | 0%            | 0%            | 1.4%
+system idle  | 1.2%          | 38%           | (OOM)
+gVisor reload| 591 ms        | 2.9 s         | 119 s
+system reload| TIMEOUT       | DIED          | (OOM)
+```
+
+system=true 慢/挂的根因：
+- 每个 endpoint 一个真 Linux TUN device，创建走 netlink 慢路径；100 ep 起就开始 "take too much time to finish" 警告
+- mtu 改一次每 endpoint 都要 close + recreate TUN device，500 直接 DIED
+- Linux kernel 持有 500+ TUN device + sing-tun 包装层调度算到 38% idle CPU
+- 1k 起 OOM 反而比 gVisor 还早（sing-tun 包装 + kernel netdev state 加起来更重）
+
+**memory 省的 30-40% 完全被 reload + idle CPU + 启动慢吞回去**。multi-endpoint 在两种 device 模式下都不行。
+
 ### 关键观察
 
 1. **每 endpoint ~6.6 MB**（线性扩张，4 个数据点都一致）。这是 gVisor netstack + WG device + 多个 goroutine（每 endpoint 至少 4-5 个 worker）+ Go GC overhead 摊出来的固定成本。

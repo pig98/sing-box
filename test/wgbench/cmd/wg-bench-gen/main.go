@@ -61,6 +61,7 @@ type endpointJSON struct {
 	Type       string     `json:"type"`
 	Tag        string     `json:"tag"`
 	System     bool       `json:"system"`
+	Name       string     `json:"name,omitempty"`
 	PrivateKey string     `json:"private_key"`
 	Address    []string   `json:"address"`
 	MTU        int        `json:"mtu,omitempty"`
@@ -198,22 +199,32 @@ func writeSingbox(out string, clientPrivB64 string, peers []peerSpec, scaleMode 
 //     因为各自 gVisor stack 独立）
 //   - keepalive 由 -keepalive 控制
 //   - mtu 由 -endpoint-mtu 控制（0 = 不写 mtu 字段，sing-box 默认 1408）
+//   - system: true 时给每个 endpoint name=wgb{idx} 避免 TUN 名冲突（Linux 限制 15 字符）
 //
 // 没 route.rules（这个 bench 不测路由）。
 // [nvpn-hotreload endpoint-scale bench]
-func writeEndpointsSingbox(out string, n int, seed string, keepalive, endpointMTU int) error {
+func writeEndpointsSingbox(out string, n int, seed string, keepalive, endpointMTU int, system bool) error {
 	endpoints := make([]endpointJSON, n)
 	for i := 0; i < n; i++ {
 		priv := privFromSeed(seed+"-ep-priv", i)
 		remotePriv := privFromSeed(seed+"-ep-remote", i)
 		remotePub := pubFromPriv(remotePriv)
 		allowedIP := fmt.Sprintf("10.%d.%d.0/24", (i>>8)&0xff, i&0xff)
-		endpoints[i] = endpointJSON{
+		// system=true 下每个 TUN device 是 OS 实体，需要唯一 IP；gVisor 下共享 10.255.255.254/8
+		// 即可（每个 stack 私有，OS 不感知）。
+		var addr string
+		if system {
+			// 唯一 /32：10.X.Y.Z/32 from idx
+			addr = fmt.Sprintf("10.%d.%d.%d/32", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		} else {
+			addr = "10.255.255.254/8"
+		}
+		ep := endpointJSON{
 			Type:       "wireguard",
 			Tag:        fmt.Sprintf("wg-%06d", i),
-			System:     false,
+			System:     system,
 			PrivateKey: base64.StdEncoding.EncodeToString(priv),
-			Address:    []string{"10.255.255.254/8"},
+			Address:    []string{addr},
 			MTU:        endpointMTU,
 			Peers: []peerJSON{{
 				PublicKey:                   base64.StdEncoding.EncodeToString(remotePub),
@@ -223,6 +234,11 @@ func writeEndpointsSingbox(out string, n int, seed string, keepalive, endpointMT
 				PersistentKeepaliveInterval: keepalive,
 			}},
 		}
+		if system {
+			// Linux TUN 名字最多 15 字符，wgb{idx} 最长 wgb999999 = 9 字符，安全
+			ep.Name = fmt.Sprintf("wgb%d", i)
+		}
+		endpoints[i] = ep
 	}
 	cfg := configJSON{
 		Log: logJSON{Level: "info", Timestamp: true},
@@ -304,6 +320,8 @@ func main() {
 		"endpoint-scale mode: generate N WireGuard endpoints, each with its own private_key + 1 dummy peer. 0 = disabled (use single-endpoint -n mode)")
 	endpointMTU := flag.Int("endpoint-mtu", 0,
 		"endpoint-scale mode: per-endpoint MTU (0 = default). Use a non-zero value in v2 to trigger Endpoint.Create per endpoint on reload (testing modify path)")
+	endpointSystem := flag.Bool("endpoint-system", false,
+		"endpoint-scale mode: set system=true on each endpoint (real OS TUN device, requires NET_ADMIN + sing-box built WITHOUT with_gvisor)")
 	flag.Parse()
 
 	// 互斥：-endpoints 跟 -n 不能同时用
@@ -316,12 +334,12 @@ func main() {
 			fmt.Fprintf(os.Stderr, "endpoints out of range: %d\n", *endpoints)
 			os.Exit(2)
 		}
-		if err := writeEndpointsSingbox(*out, *endpoints, *seed, *keepalive, *endpointMTU); err != nil {
+		if err := writeEndpointsSingbox(*out, *endpoints, *seed, *keepalive, *endpointMTU, *endpointSystem); err != nil {
 			fmt.Fprintf(os.Stderr, "write %s: %v\n", *out, err)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stderr, "generated mode=endpoints n=%d keepalive=%d mtu=%d → %s\n",
-			*endpoints, *keepalive, *endpointMTU, *out)
+		fmt.Fprintf(os.Stderr, "generated mode=endpoints n=%d keepalive=%d mtu=%d system=%v → %s\n",
+			*endpoints, *keepalive, *endpointMTU, *endpointSystem, *out)
 		return
 	}
 

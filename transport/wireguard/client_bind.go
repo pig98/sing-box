@@ -222,6 +222,15 @@ func (c *ClientBind) ClearReservedEndpoints() {
 	c.reservedForEndpoint = make(map[netip.AddrPort][3]uint8)
 }
 
+// RemoveReservedForEndpoint 删单条 reserved 映射。给 delta-only UpdatePeers 用：
+// 只清掉 removed peer 或 endpoint-改了的 peer 老条目，不影响其它 peer 的状态。
+// [nvpn-hotreload]
+func (c *ClientBind) RemoveReservedForEndpoint(destination netip.AddrPort) {
+	c.reservedMu.Lock()
+	defer c.reservedMu.Unlock()
+	delete(c.reservedForEndpoint, destination)
+}
+
 type wireConn struct {
 	net.PacketConn
 	conn   net.Conn

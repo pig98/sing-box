@@ -361,7 +361,11 @@ func buildPeerConfigs(rawPeers []PeerOptions) ([]peerConfig, []netip.Prefix, err
 // 调用方据此 fallback 整个 endpoint recreate。
 //
 // 调用前提：device 必须已经 Start 过（e.device != nil）。
-// [nvpn-hotreload]
+//
+// [nvpn-hotreload] B14j: delta-only 模式。先 diff old vs new 找 added/removed/modified
+// 集合，IpcSet 只写变化的 peer（modified 用 update_only=true、removed 用 remove=true），
+// 不再 replace_peers=true 全量重建。典型 reload（改 1-10 个 peer）从 N 倍线性
+// 降到常数；no-op（diff 为空）直接 return，省 IpcSet 整次开销。
 func (e *Endpoint) UpdatePeers(newRawPeers []PeerOptions) error {
 	e.peersMu.Lock()
 	defer e.peersMu.Unlock()
@@ -392,26 +396,62 @@ func (e *Endpoint) UpdatePeers(newRawPeers []PeerOptions) error {
 		}
 	}
 
-	// 构造 IPC：replace_peers=true 让 device 原子替换 peer 列表
-	var ipcConf strings.Builder
-	ipcConf.WriteString("replace_peers=true")
-	for _, peer := range newPeers {
-		ipcConf.WriteString(peer.GenerateIpcLines())
+	// ── Delta diff (A1) ─────────────────────────────────────────────
+	diff := diffPeers(e.peers, newPeers)
+
+	// A2: 没有任何 peer 变化 → 跳过 IpcSet 整次开销
+	if len(diff.added) == 0 && len(diff.removed) == 0 && len(diff.modified) == 0 {
+		return nil
 	}
+
+	// ── 构造 IPC：只写 diff 部分 ──────────────────────────────────
+	// 顺序：先 remove（释放 pubkey 槽位）→ modify（update_only=true）→ add（新建）
+	var ipcConf strings.Builder
+	// 预估容量：每条 ~120 字节，加 modified 的 allowed_ips 行
+	ipcConf.Grow(120 * (len(diff.added) + len(diff.removed) + len(diff.modified)))
+
+	for _, p := range diff.removed {
+		ipcConf.WriteString("\npublic_key=")
+		ipcConf.WriteString(p.publicKeyHex)
+		ipcConf.WriteString("\nremove=true")
+	}
+	for _, mod := range diff.modified {
+		ipcConf.WriteString(mod.generateIpcLinesUpdate())
+	}
+	for _, p := range diff.added {
+		ipcConf.WriteString(p.GenerateIpcLines())
+	}
+
 	if err := e.device.IpcSet(ipcConf.String()); err != nil {
 		return E.Cause(err, "wireguard IpcSet for peer update")
 	}
 
-	// 更新 bind 的 reservedForEndpoint —— 先清空老 peer 的 reserved 条目（M1 修复：
-	// 否则被删的 peer 的 reserved 字节会泄漏到新 peer 集合）。仅对自有 ClientBind 有效；
-	// upstream StdNetBind（dialer 实现 WireGuardListener 时走的）我们不动。
-	if cb, ok := e.bind.(*ClientBind); ok {
-		cb.ClearReservedEndpoints()
-	}
+	// ── 更新 bind 的 reservedForEndpoint —— 也走 delta 而非 ClearAll ──
 	if e.bind != nil {
-		for _, peer := range newPeers {
-			if peer.reserved != [3]uint8{} && peer.endpoint.IsValid() {
-				e.bind.SetReservedForEndpoint(peer.endpoint, peer.reserved)
+		if cb, ok := e.bind.(*ClientBind); ok {
+			// 删 removed peer 的老条目
+			for _, p := range diff.removed {
+				if p.endpoint.IsValid() {
+					cb.RemoveReservedForEndpoint(p.endpoint)
+				}
+			}
+			// modified peer：删老 endpoint 条目（可能跟新的不一样），加新条目
+			for _, mod := range diff.modified {
+				if mod.old.endpoint.IsValid() && mod.old.endpoint != mod.new.endpoint {
+					cb.RemoveReservedForEndpoint(mod.old.endpoint)
+				}
+				if mod.new.reserved != [3]uint8{} && mod.new.endpoint.IsValid() {
+					cb.SetReservedForEndpoint(mod.new.endpoint, mod.new.reserved)
+				} else if mod.new.endpoint.IsValid() && mod.old.reserved != [3]uint8{} {
+					// reserved 从非 0 改 0：显式清掉
+					cb.RemoveReservedForEndpoint(mod.new.endpoint)
+				}
+			}
+		}
+		// added peer：写新条目（对 upstream StdNetBind / ClientBind 都适用）
+		for _, p := range diff.added {
+			if p.reserved != [3]uint8{} && p.endpoint.IsValid() {
+				e.bind.SetReservedForEndpoint(p.endpoint, p.reserved)
 			}
 		}
 	}
@@ -435,4 +475,92 @@ func prefixSliceEqualSet(a, b []netip.Prefix) bool {
 		}
 	}
 	return true
+}
+
+// peerConfig.equalContent 判断两个 peerConfig 内容是否相同（除 public_key 外）。
+// public_key 是身份不在内容里 —— 调用前自己保证两边 publicKeyHex 一致。
+// [nvpn-hotreload] B14j
+func (a peerConfig) equalContent(b peerConfig) bool {
+	return a.endpoint == b.endpoint &&
+		a.destination == b.destination &&
+		a.preSharedKeyHex == b.preSharedKeyHex &&
+		a.keepalive == b.keepalive &&
+		a.reserved == b.reserved &&
+		prefixSliceEqualSet(a.allowedIPs, b.allowedIPs)
+}
+
+// peerModification 记录一个 peer 的"老"和"新"。生成 update_only IPC 时按需 emit 变化字段。
+// [nvpn-hotreload] B14j
+type peerModification struct {
+	old peerConfig
+	new peerConfig
+}
+
+// peerDiffResult diffPeers 的结果。
+// [nvpn-hotreload] B14j
+type peerDiffResult struct {
+	added    []peerConfig
+	removed  []peerConfig
+	modified []peerModification
+}
+
+// diffPeers 按 publicKey 索引 old/new，得出 added/removed/modified 三集合。
+// 时间复杂度 O(N)，N = max(len(old), len(new))。
+// [nvpn-hotreload] B14j
+func diffPeers(old, new []peerConfig) peerDiffResult {
+	oldByKey := make(map[string]peerConfig, len(old))
+	for _, p := range old {
+		oldByKey[p.publicKeyHex] = p
+	}
+	seen := make(map[string]struct{}, len(new))
+	var added []peerConfig
+	var modified []peerModification
+	for _, p := range new {
+		seen[p.publicKeyHex] = struct{}{}
+		if oldP, ok := oldByKey[p.publicKeyHex]; ok {
+			if !oldP.equalContent(p) {
+				modified = append(modified, peerModification{old: oldP, new: p})
+			}
+		} else {
+			added = append(added, p)
+		}
+	}
+	var removed []peerConfig
+	for _, p := range old {
+		if _, ok := seen[p.publicKeyHex]; !ok {
+			removed = append(removed, p)
+		}
+	}
+	return peerDiffResult{added: added, removed: removed, modified: modified}
+}
+
+// generateIpcLinesUpdate 给 modified peer emit "只含变化字段" 的 IPC 段。
+// 用 update_only=true 让 wireguard-go 拒绝创建（要求 peer 已存在），保证不会
+// 因为 pubkey 拼错误建空 peer。
+// [nvpn-hotreload] B14j
+func (m peerModification) generateIpcLinesUpdate() string {
+	var b strings.Builder
+	b.WriteString("\npublic_key=")
+	b.WriteString(m.new.publicKeyHex)
+	b.WriteString("\nupdate_only=true")
+	if m.new.endpoint != m.old.endpoint && m.new.endpoint.IsValid() {
+		b.WriteString("\nendpoint=")
+		b.WriteString(m.new.endpoint.String())
+	}
+	if m.new.preSharedKeyHex != m.old.preSharedKeyHex {
+		b.WriteString("\npreshared_key=")
+		b.WriteString(m.new.preSharedKeyHex) // 空字符串 = 清掉 psk
+	}
+	if m.new.keepalive != m.old.keepalive {
+		b.WriteString("\npersistent_keepalive_interval=")
+		b.WriteString(F.ToString(m.new.keepalive))
+	}
+	if !prefixSliceEqualSet(m.new.allowedIPs, m.old.allowedIPs) {
+		b.WriteString("\nreplace_allowed_ips=true")
+		for _, ip := range m.new.allowedIPs {
+			b.WriteString("\nallowed_ip=")
+			b.WriteString(ip.String())
+		}
+	}
+	return b.String()
 }

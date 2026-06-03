@@ -98,17 +98,21 @@ baseline 才能近似得到 WG 净贡献。
 
 `--cpus 4 --memory 8g`（M1 Mac Docker Desktop / LinuxKit kernel 5.15.0，2026-06）
 
-### sing-box（wireguard-go 用户态）
+### sing-box（wireguard-go 用户态，**B14j delta-only path 之后**）
 
 ```
 n,startup_ms,rss_mb,idle_cpu_pct,reload_ms,keepalive_cpu_pct
-100,52,34,0.0,58,0.0
-500,126,51,0.0,236,1.2
-1000,226,68,0.0,444,3.8
-5000,1108,209,0.0,2260,28.2
-10000,2380,393,0.0,4445,83.4
-50000,12261,1693,0.0,24585,383.6
+100,54,33,0.0,6,0.0
+500,127,48,0.0,32,0.0
+1000,226,66,0.0,59,0.0
+5000,1084,214,0.0,160,0.0
+10000,2225,394,0.0,340,0.0
+50000,12252,1700,0.0,1523,0.0
 ```
+
+> **B14j 前 reload 列**（`replace_peers=true` 全量重建）：n=5w 24.6s → n=1k 444ms。delta-only 后 5w → 1.5s（**16x**）。
+> 
+> **`keepalive_cpu_pct` 列在 B14j 后变成 0** —— 不是 keepalive 真消失了，是之前测到的 384% 实际是 handshake retry storm（不通的 server 反复重试）。delta path 不重建 peer → 无 storm。要测真 keepalive CPU 需要 server 端真握手成功，本 bench 不覆盖。
 
 ### kernel WG
 
@@ -122,33 +126,27 @@ n,setup_ms,slab_delta_mb,idle_cpu_pct,idle_delta,reload_ms,keepalive_cpu_pct,kee
 50000,2351,81,17.6,0.0,937,206.8,152.8
 ```
 
-### 对比（同 4c/8g）
+### 对比（同 4c/8g，sing-box 走 B14j delta-only）
 
 | n | metric | sing-box | kernel WG | 倍数差距 |
 |---|---|---|---|---|
-| 1k | 内存 | 68 MB | 1 MB | **~70x** |
-| 1k | reload | 444 ms | 19 ms | ~23x |
-| 1k | keepalive CPU | 3.8% | ~0%（噪声内） | — |
-| 1w | 内存 | 393 MB | 16 MB | **~25x** |
-| 1w | reload | 4.4 s | 168 ms | ~26x |
-| 1w | keepalive CPU | 83.4% | 5.6% | **~15x** |
-| 5w | 内存 | 1693 MB | 81 MB | **~21x** |
+| 1k | 内存 | 66 MB | 1 MB | **~66x** |
+| 1k | reload | 59 ms | 19 ms | ~3x |
+| 1w | 内存 | 394 MB | 16 MB | **~25x** |
+| 1w | reload | 340 ms | 168 ms | ~2x |
+| 5w | 内存 | 1700 MB | 81 MB | **~21x** |
 | 5w | 启动 / setup | 12.3 s | 2.4 s | ~5x |
-| 5w | reload | 24.6 s | 0.94 s | **~26x** |
-| 5w | keepalive CPU | 383.6% | 152.8% | ~2.5x |
+| 5w | reload | **1.5 s** | 0.94 s | **~1.6x** |
 
-**读法**：
-- **内存差距 20-70x**：kernel WG 每 peer 大约 1.6 KB；wireguard-go 30-35 KB（gVisor netstack
-  + Go runtime + per-peer goroutine state 开销）
-- **reload 差距 ~25x**：kernel `wg syncconf` 是 in-kernel diff；sing-box `UpdatePeers`
-  要 JSON parse + IpcSet 文本协议 + 重建 prefix trie
-- **keepalive CPU 差距**：小 N 时 kernel 几乎免费；5w peer 也只占 1.5 核；
-  sing-box 同 5w 几乎打爆 4 核。差距随 N 缩小，因为 kernel WG 走优化的 SIMD
-  ChaCha20-Poly1305，而 wireguard-go 是纯 Go 实现，但绝对量在 50K@25s ≈ 2000pps
-  时仍不算大（kernel 1.5 核 vs sing-box 4 核）
+> **B14j 之前** sing-box 5w reload 是 24.6 s（~26x slower than kernel）。delta-only path 把它压到 1.5 s —— 跟 kernel 已经是同一个量级。reload 不再是 wireguard-go 的明显瓶颈。
+
+**读法**（B14j 之后）：
+- **内存差距 20-70x 仍存在**：kernel WG 每 peer ~1.6 KB；wireguard-go 30-35 KB（gVisor netstack + Go runtime + per-peer goroutine state 都摊在里头）。这是 wireguard-go 架构成本，本次优化没动
+- **reload 差距 ~1.6-3x**：B14j 让两边同一量级。剩下的差距来自 wireguard-go 的 IPC 字符串协议（kernel 用 netlink）
+- **keepalive CPU 真值**本 bench 测不到（前提是真服务器握手成功才有真 keepalive；我们的 peer 全指 UDP discard）。原本测到的 384% CPU 是 handshake retry storm，delta path 不再触发
 - **4c/8g 容量上限**：
-  - sing-box wireguard-go：~1w peer 开 keepalive 已占 1 核；2w 起 CPU 见底
-  - kernel WG：5w peer 开 keepalive 占 1.5 核，10w peer 应该仍可承受
+  - sing-box wireguard-go：内存约束 5w peer（1.7 GB）；reload 不再是瓶颈
+  - kernel WG：>5w peer 都有余地，内存基本不构成限制
 
 ## 自己重跑指南
 

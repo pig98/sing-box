@@ -102,24 +102,25 @@ func DiffDNSServers(old, new []DNSServerOptions) ResourceChange[DNSServerOptions
 
 // OptionsChanges 记录两份 Options 间哪些 top-level 字段变了
 type OptionsChanges struct {
-	Log                   bool
-	DNS                   bool // dns 任意字段变化
-	DNSOnlyRules          bool // dns 变化仅限 rules（向后兼容字段）
+	Log                    bool
+	DNS                    bool // dns 任意字段变化
+	DNSOnlyRules           bool // dns 变化仅限 rules（向后兼容字段）
 	DNSOnlyRulesAndServers bool // dns 变化仅限 rules + servers（可热加载的更宽范围）
-	DNSServersChange      ResourceChange[DNSServerOptions] // dns.servers by-tag 增量
-	NTP                   bool
-	Certificate           bool
-	Endpoints             bool                     // endpoint 切片任意变化（含顺序）
-	EndpointsChange       ResourceChange[Endpoint] // by-tag 增量
-	Inbounds              bool
-	InboundsChange        ResourceChange[Inbound] // [nvpn-hotreload]
-	Outbounds             bool
-	OutboundsChange       ResourceChange[Outbound] // [nvpn-hotreload]
-	Route                 bool                     // route 任意字段变化
-	RouteOnlyRules        bool                     // route 变化仅限 rules / rule_set
-	Services              bool
-	Experimental          bool
-	Schema                bool
+	DNSRulesChanged        bool // dns.rules 切片是否真的变了（用来区分「仅 servers 变」vs「rules 也变」）
+	DNSServersChange       ResourceChange[DNSServerOptions] // dns.servers by-tag 增量
+	NTP                    bool
+	Certificate            bool
+	Endpoints              bool                     // endpoint 切片任意变化（含顺序）
+	EndpointsChange        ResourceChange[Endpoint] // by-tag 增量
+	Inbounds               bool
+	InboundsChange         ResourceChange[Inbound] // [nvpn-hotreload]
+	Outbounds              bool
+	OutboundsChange        ResourceChange[Outbound] // [nvpn-hotreload]
+	Route                  bool                     // route 任意字段变化
+	RouteOnlyRules         bool                     // route 变化仅限 rules / rule_set
+	Services               bool
+	Experimental           bool
+	Schema                 bool
 }
 
 // DiffOptions 计算 OptionsChanges。RawMessage 字段被忽略（它是输入侧原始 JSON，
@@ -145,13 +146,17 @@ func DiffOptions(a, b Options) OptionsChanges {
 		c.DNSOnlyRules = dnsOnlyRulesChanged(a.DNS, b.DNS)
 		c.DNSOnlyRulesAndServers = dnsOnlyRulesAndServersChanged(a.DNS, b.DNS)
 		var aServers, bServers []DNSServerOptions
+		var aRules, bRules []DNSRule
 		if a.DNS != nil {
 			aServers = a.DNS.Servers
+			aRules = a.DNS.Rules
 		}
 		if b.DNS != nil {
 			bServers = b.DNS.Servers
+			bRules = b.DNS.Rules
 		}
 		c.DNSServersChange = DiffDNSServers(aServers, bServers)
+		c.DNSRulesChanged = !reflect.DeepEqual(aRules, bRules)
 	}
 	if c.Inbounds {
 		c.InboundsChange = DiffInbounds(a.Inbounds, b.Inbounds)
@@ -226,8 +231,7 @@ func (c OptionsChanges) OnlyRouteChanged() bool {
 //   - 不可热加载字段（log / ntp / cert / services / experimental / schema）均未变
 //   - 若 route 变化必须 RouteOnlyRules=true（仅 rules/rule_set 变）
 //   - 若 dns 变化必须 DNSOnlyRulesAndServers=true（仅 rules 和/或 servers 变）
-//   - inbound / outbound / endpoint 变化必须是 by-tag add/remove/modify（不是顺序变）
-//   - 至少有一项实际变化
+//   - 必须至少有一项实质变化（用 Nothing() 反向判定，保证「仅顺序变」走 no-op 一致）
 //
 // [nvpn-hotreload]
 func (c OptionsChanges) CanHotReload() bool {
@@ -240,25 +244,36 @@ func (c OptionsChanges) CanHotReload() bool {
 	if c.DNS && !c.DNSOnlyRulesAndServers {
 		return false
 	}
-	// inbound/outbound/endpoint：DeepEqual 失败但 by-tag diff 为空（仅顺序变）→
-	// 没有真实变化，不需要 hot-reload；如果还有别的变化（route/dns），让那边决定。
-	hasResourceChange := c.InboundsChange.NonEmpty() ||
-		c.OutboundsChange.NonEmpty() ||
-		c.EndpointsChange.NonEmpty() ||
-		c.DNSServersChange.NonEmpty()
-	hasChange := (c.Route && c.RouteOnlyRules) || (c.DNS && c.DNSOnlyRulesAndServers) || hasResourceChange
-	return hasChange
+	// 至少要有一项真变化。若所有变化都是「仅顺序变」（Nothing 也认为是 no-op）→ false
+	if c.Nothing() {
+		return false
+	}
+	return true
 }
 
 // Nothing 返回是否完全没变化。SIGHUP 时如果两份完全一样，跳过任何操作。
 // inbound/outbound/endpoint 的「仅顺序变」（DeepEqual 失败但 by-tag diff 空）也算 Nothing
-// —— 顺序在 sing-box 里通常无语义（除非用户依赖 outbounds[0] 自动作为默认 outbound，
-// 但那种情况下应该用 route.final 显式指定）。
+// —— 顺序在 sing-box 里通常无语义。同样 dns.servers 仅顺序变（rules / 其它字段不变）
+// 也算 Nothing —— TransportManager 按 tag 查 transport，slice 顺序无运行时意义。
+// route 任意变化都算实质（rules 顺序 = 优先级），所以 c.Route 直接 disqualify。
 func (c OptionsChanges) Nothing() bool {
 	if c.Log || c.NTP || c.Certificate ||
 		c.Services || c.Experimental || c.Schema ||
-		c.Route || c.DNS {
+		c.Route {
 		return false
+	}
+	// DNS：仅 servers 顺序变 + rules 不变 + 没改其它字段 → Nothing
+	if c.DNS {
+		if !c.DNSOnlyRulesAndServers {
+			return false // dns 还改了 final/cache/reverse_mapping 等
+		}
+		if c.DNSRulesChanged {
+			return false // dns rules 真改了
+		}
+		if c.DNSServersChange.NonEmpty() {
+			return false // dns servers 真增删改了
+		}
+		// 否则：c.DNS=true 但实际就是 servers slice 顺序变 → 当 no-op
 	}
 	// inbound/outbound/endpoint：只有 by-tag diff 非空才算实质变化
 	if c.Inbounds && c.InboundsChange.NonEmpty() {

@@ -473,9 +473,22 @@ func TestNothing_DNSServersReorderOnly(t *testing.T) {
 	require.True(t, c.DNS, "DeepEqual 失败")
 	require.False(t, c.DNSServersChange.NonEmpty(), "by-tag diff 空")
 	require.True(t, c.DNSOnlyRulesAndServers, "其它 dns 字段没变")
-	// Nothing：DNS bool 为 true 但 by-tag diff 空且其它 dns 字段没变
-	// 当前实现：c.DNS 为 true 时 Nothing 返回 false，所以仅顺序变会走 CanHotReload→hotReload→空 hotReload→
-	//   no-op 等价。这个细节下文 §3.5 文档里有说明。
-	require.False(t, c.Nothing(), "实现层面 c.DNS=true → Nothing=false；但 hotReload 实际执行时所有 step 都是空操作 → 等价 no-op")
-	require.True(t, c.CanHotReload(), "由 CanHotReload 接管，hotReload 实际是空操作")
+	require.False(t, c.DNSRulesChanged, "rules 没变")
+	require.True(t, c.Nothing(), "仅 servers 顺序变 → Nothing 跟 outbound/inbound/endpoint reorder 一致")
+	require.False(t, c.CanHotReload(), "Nothing → CanHotReload=false（不进 hotReload）")
+}
+
+func TestCanHotReload_DNSRulesReorderOnly_True(t *testing.T) {
+	// dns.rules 顺序变（即使 by-index 顺序变）→ rules 真改了（优先级变）→ hot-reload
+	a := Options{DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Rules: []DNSRule{{Type: "default"}, {Type: "logical"}},
+	}}}
+	b := Options{DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Rules: []DNSRule{{Type: "logical"}, {Type: "default"}},
+	}}}
+	c := DiffOptions(a, b)
+	require.True(t, c.DNS)
+	require.True(t, c.DNSRulesChanged, "rules 顺序变也是 changed")
+	require.True(t, c.CanHotReload(), "rules 改了走 hot-reload")
+	require.False(t, c.Nothing())
 }

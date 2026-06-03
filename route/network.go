@@ -40,6 +40,7 @@ type NetworkManager struct {
 
 	autoDetectInterface    bool
 	defaultOptions         adapter.NetworkOptions
+	defaultOptionsMu       sync.RWMutex // [nvpn-hotreload] 保护 defaultOptions，让 ReloadDefaultDomainResolver 跟读路径 race-safe
 	autoRedirectOutputMark uint32
 	networkMonitor         tun.NetworkUpdateMonitor
 	interfaceMonitor       tun.DefaultInterfaceMonitor
@@ -395,7 +396,36 @@ func (r *NetworkManager) ProtectFunc() control.Func {
 }
 
 func (r *NetworkManager) DefaultOptions() adapter.NetworkOptions {
+	r.defaultOptionsMu.RLock()
+	defer r.defaultOptionsMu.RUnlock()
 	return r.defaultOptions
+}
+
+// ReloadDefaultDomainResolver 原子替换 defaultOptions 里跟 default_domain_resolver
+// 相关的两个字段（DomainResolver tag + DomainResolveOptions）。其它字段（BindInterface
+// / RoutingMark / NetworkStrategy 等）不动。
+//
+// 调用时机：cmd_run.go hotReload Step 3，发生在 DNS server add/modify 之后（确保新的
+// transport tag 已经存在）、route.Router.ReloadRules 之前（保证后续 rules 用新 resolver）。
+//
+// 语义边界：上游 sing-box 的 dialer 在构造时把 resolver 的 transport 引用 baked-in
+// （common/dialer/dialer.go:62-106 把 DefaultOptions() 读出来的 server / transport
+// 灌进 ResolveDialer）。本方法只更新 NetworkManager 持有的 NetworkOptions，**已经存在的
+// dialer 仍指向旧 resolver**；只有 hot-reload 期间新建/重建的 outbound（含通过 outbound
+// modify 路径走 manager.Create 替换实例）才用新值。跟 DNS server hot-reload 同款语义。
+// [nvpn-hotreload]
+func (r *NetworkManager) ReloadDefaultDomainResolver(opts *option.DomainResolveOptions) {
+	resolved := common.PtrValueOrDefault(opts)
+	r.defaultOptionsMu.Lock()
+	r.defaultOptions.DomainResolver = resolved.Server
+	r.defaultOptions.DomainResolveOptions = adapter.DNSQueryOptions{
+		Strategy:     C.DomainStrategy(resolved.Strategy),
+		DisableCache: resolved.DisableCache,
+		RewriteTTL:   resolved.RewriteTTL,
+		ClientSubnet: resolved.ClientSubnet.Build(netip.Prefix{}),
+	}
+	r.defaultOptionsMu.Unlock()
+	r.logger.Info("[hotreload] default_domain_resolver reloaded: server=", resolved.Server)
 }
 
 func (r *NetworkManager) RegisterAutoRedirectOutputMark(mark uint32) error {

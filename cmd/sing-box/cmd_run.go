@@ -388,6 +388,15 @@ func hotReload(instance *box.Box, newOpts option.Options, changes option.Options
 
 	// Step 3: Swap rules. route 先于 dns，因为 dns rules 可能引用 route 的 rule_set。
 	if changes.Route {
+		// [nvpn-hotreload] default_domain_resolver 变了先 reload —— 后续 rules 重建跟着用新 resolver。
+		// 跟 dns server hot-reload 同款语义：只影响新建/重建的 dialer，已有 dialer baked-in。
+		if changes.RouteDefaultDomainResolverChanged {
+			var newResolver *option.DomainResolveOptions
+			if newOpts.Route != nil {
+				newResolver = newOpts.Route.DefaultDomainResolver
+			}
+			instance.Network().ReloadDefaultDomainResolver(newResolver)
+		}
 		var rules []option.Rule
 		var ruleSets []option.RuleSet
 		if newOpts.Route != nil {

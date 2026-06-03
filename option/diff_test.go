@@ -207,7 +207,85 @@ func TestDiffOptions_Route_AutoDetectInterfaceChanged(t *testing.T) {
 	c := DiffOptions(a, b)
 	require.True(t, c.Route)
 	require.False(t, c.RouteOnlyRules, "auto_detect_interface 变 → 不算 RouteOnlyRules")
+	require.False(t, c.RouteOnlyRulesAndDomainResolver, "auto_detect_interface 也不在热加载 gate 范围里")
 	require.False(t, c.CanHotReload())
+}
+
+// [nvpn-hotreload] default_domain_resolver hot-reload 系列测试
+
+func TestDiffOptions_Route_OnlyDefaultDomainResolverChanged(t *testing.T) {
+	a := Options{
+		Route: &RouteOptions{
+			Final:                 "direct",
+			DefaultDomainResolver: &DomainResolveOptions{Server: "dns-a"},
+		},
+	}
+	b := a
+	b.Route = &RouteOptions{
+		Final:                 "direct",
+		DefaultDomainResolver: &DomainResolveOptions{Server: "dns-b"},
+	}
+	c := DiffOptions(a, b)
+	require.True(t, c.Route, "default_domain_resolver 变 → c.Route=true")
+	require.False(t, c.RouteOnlyRules, "default_domain_resolver 变不属于 RouteOnlyRules")
+	require.True(t, c.RouteOnlyRulesAndDomainResolver, "仅 default_domain_resolver 变 → 落在 RouteOnlyRulesAndDomainResolver gate 里")
+	require.True(t, c.RouteDefaultDomainResolverChanged, "RouteDefaultDomainResolverChanged 真实变化标记")
+	require.True(t, c.CanHotReload(), "应可热加载")
+}
+
+func TestDiffOptions_Route_DefaultDomainResolverNilToValue(t *testing.T) {
+	// nil → 非 nil 也算变化
+	a := Options{Route: &RouteOptions{Final: "direct"}}
+	b := Options{Route: &RouteOptions{
+		Final:                 "direct",
+		DefaultDomainResolver: &DomainResolveOptions{Server: "dns-new"},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.RouteDefaultDomainResolverChanged)
+	require.True(t, c.RouteOnlyRulesAndDomainResolver)
+	require.True(t, c.CanHotReload())
+}
+
+func TestDiffOptions_Route_DefaultDomainResolverValueToNil(t *testing.T) {
+	a := Options{Route: &RouteOptions{
+		Final:                 "direct",
+		DefaultDomainResolver: &DomainResolveOptions{Server: "dns-old"},
+	}}
+	b := Options{Route: &RouteOptions{Final: "direct"}}
+	c := DiffOptions(a, b)
+	require.True(t, c.RouteDefaultDomainResolverChanged)
+	require.True(t, c.RouteOnlyRulesAndDomainResolver)
+	require.True(t, c.CanHotReload())
+}
+
+func TestDiffOptions_Route_RulesAndDefaultDomainResolverBothChanged(t *testing.T) {
+	// rules 变 + default_domain_resolver 变 → 都在 gate 范围里
+	a := Options{Route: &RouteOptions{
+		Final:                 "direct",
+		Rules:                 []Rule{{Type: "default"}},
+		DefaultDomainResolver: &DomainResolveOptions{Server: "dns-a"},
+	}}
+	b := Options{Route: &RouteOptions{
+		Final:                 "direct",
+		Rules:                 []Rule{},
+		DefaultDomainResolver: &DomainResolveOptions{Server: "dns-b"},
+	}}
+	c := DiffOptions(a, b)
+	require.False(t, c.RouteOnlyRules, "rules+default_domain_resolver 同时变 → 不是 only-rules")
+	require.True(t, c.RouteOnlyRulesAndDomainResolver)
+	require.True(t, c.RouteDefaultDomainResolverChanged)
+	require.True(t, c.CanHotReload())
+}
+
+func TestDiffOptions_Route_OnlyRulesUnaffected(t *testing.T) {
+	// 既有的"仅 rules 变"行为不能回归
+	a := Options{Route: &RouteOptions{Final: "direct", Rules: []Rule{}}}
+	b := Options{Route: &RouteOptions{Final: "direct", Rules: []Rule{{Type: "default"}}}}
+	c := DiffOptions(a, b)
+	require.True(t, c.RouteOnlyRules, "仅 rules 变 → RouteOnlyRules 仍然 true（向后兼容）")
+	require.True(t, c.RouteOnlyRulesAndDomainResolver, "也算可热加载 gate 范围")
+	require.False(t, c.RouteDefaultDomainResolverChanged, "默认 resolver 没变")
+	require.True(t, c.CanHotReload())
 }
 
 func TestDiffOptions_CanHotReload_RequiresChange(t *testing.T) {

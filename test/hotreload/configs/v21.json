@@ -1,0 +1,48 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "experimental": { "clash_api": { "external_controller": "127.0.0.1:9091" } },
+  "dns": {
+    "servers": [{ "tag": "local", "type": "local" }],
+    "rules": []
+  },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 7890 }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" },
+    { "type": "direct", "tag": "direct-extra" }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-A",
+      "system": false,
+      "private_key": "uAjvOaQv3UQvDqp8qrCsxoq8H4N4HnW5xRGqXXUYjjk=",
+      "address": ["10.10.0.2/32"],
+      "mtu": 1380,
+      "peers": [
+        {
+          "public_key": "RKj602wBiFSILQKiuLHe9QWeE9uL1Md4IF4DPcmWoDM=",
+          "address": "127.0.0.1",
+          "port": 51821,
+          "allowed_ips": ["10.10.0.0/24"],
+          "persistent_keepalive_interval": 25
+        },
+        {
+          "public_key": "qKLAyEBgUQ8XW+jbAvB5tQePtCDXM07PWyEHX9OdNH0=",
+          "address": "127.0.0.1",
+          "port": 51824,
+          "allowed_ips": ["10.30.0.0/24"]
+        }
+      ]
+    }
+  ],
+  "route": {
+    "final": "direct",
+    "default_domain_resolver": { "server": "local" },
+    "rules": [
+      { "ip_cidr": ["10.10.0.0/24"], "outbound": "wg-A" }
+    ]
+  }
+}

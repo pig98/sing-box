@@ -754,6 +754,56 @@ fi
 
 NEW_SB_PID=$POST_T28_PID
 
+# ── T29: route.default_domain_resolver hot-reload（之前要 stop-restart） ──
+
+info "[T29] 切到 v21（加 default_domain_resolver: server=local）：之前是 stop-restart，现在走 hot-reload"
+PRE_T29_PID=$NEW_SB_PID
+PRE_T29_RELOAD=$(grep "default_domain_resolver reloaded" $SB_LOG | wc -l)
+cp /etc/sb/v21.json $ACTIVE_CFG
+kill -HUP $PRE_T29_PID
+sleep 1
+POST_T29_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T29_PID" = "$POST_T29_PID" ] && kill -0 $POST_T29_PID 2>/dev/null; then
+    pass "T29 default_domain_resolver hot-reload 未触发 stop-restart（PID=$POST_T29_PID 不变）"
+else
+    fail "T29 PID 变了（PRE=$PRE_T29_PID, POST=$POST_T29_PID）——又回退 stop-restart 了"
+fi
+POST_T29_RELOAD=$(grep "default_domain_resolver reloaded" $SB_LOG | wc -l)
+if [ "$POST_T29_RELOAD" -gt "$PRE_T29_RELOAD" ]; then
+    pass "T29b 日志含 'default_domain_resolver reloaded'（$PRE_T29_RELOAD → $POST_T29_RELOAD）"
+else
+    fail "T29b 日志没找到 ReloadDefaultDomainResolver 标记"
+    grep -i "default_domain\|hotreload" $SB_LOG | tail -5
+fi
+RESULT_T29C=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello 2>/dev/null)
+if [ "$RESULT_T29C" = "200" ]; then
+    pass "T29c reload 后老流量正常（HTTP 200）"
+else
+    fail "T29c reload 后流量异常（HTTP $RESULT_T29C）"
+fi
+
+# T29d: reload 回 v20（移除 default_domain_resolver）——nil 化也是热加载
+info "[T29d] 切回 v20（删 default_domain_resolver）：nil 化也走 hot-reload"
+PRE_T29D_RELOAD=$POST_T29_RELOAD
+cp /etc/sb/v20.json $ACTIVE_CFG
+kill -HUP $POST_T29_PID
+sleep 1
+POST_T29D_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T29_PID" = "$POST_T29D_PID" ] && kill -0 $POST_T29D_PID 2>/dev/null; then
+    pass "T29d default_domain_resolver 删除走 hot-reload（PID=$POST_T29D_PID 不变）"
+else
+    fail "T29d PID 变了（PRE=$POST_T29_PID, POST=$POST_T29D_PID）"
+fi
+POST_T29D_RELOAD=$(grep "default_domain_resolver reloaded" $SB_LOG | wc -l)
+if [ "$POST_T29D_RELOAD" -gt "$PRE_T29D_RELOAD" ]; then
+    pass "T29e 日志含第二次 reload 标记（$PRE_T29D_RELOAD → $POST_T29D_RELOAD）"
+else
+    fail "T29e 删除 default_domain_resolver 没触发 reload 日志"
+fi
+
+NEW_SB_PID=$POST_T29D_PID
+
 # ── cleanup ────────────────────────────────────────────────────────────────
 
 info "清理..."

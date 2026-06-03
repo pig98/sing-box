@@ -7,6 +7,7 @@ import (
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 )
@@ -36,6 +37,10 @@ type NetworkManager interface {
 	// WIFI 规则贡献，NetworkManager 据此 lazy-init wifiMonitor。[nvpn-hotreload]
 	SetRouteNeedWIFIState(needWIFIState bool)
 	SetDNSNeedWIFIState(needWIFIState bool)
+	// ReloadDefaultDomainResolver 原子替换 defaultOptions 里 DomainResolver / DomainResolveOptions
+	// 两个字段；其它字段不动。语义：仅影响 hot-reload 后新建/重建的 outbound dialer
+	// （已有 dialer 已经把 transport baked-in，不受影响）。[nvpn-hotreload]
+	ReloadDefaultDomainResolver(opts *option.DomainResolveOptions)
 }
 
 type NetworkOptions struct {

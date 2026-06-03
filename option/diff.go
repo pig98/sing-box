@@ -116,9 +116,11 @@ type OptionsChanges struct {
 	InboundsChange         ResourceChange[Inbound] // [nvpn-hotreload]
 	Outbounds              bool
 	OutboundsChange        ResourceChange[Outbound] // [nvpn-hotreload]
-	Route                  bool                     // route 任意字段变化
-	RouteOnlyRules         bool                     // route 变化仅限 rules / rule_set
-	Services               bool
+	Route                              bool                     // route 任意字段变化
+	RouteOnlyRules                     bool                     // route 变化仅限 rules / rule_set
+	RouteOnlyRulesAndDomainResolver    bool                     // route 变化仅限 rules / rule_set / default_domain_resolver
+	RouteDefaultDomainResolverChanged  bool                     // default_domain_resolver 字段本身变化（含 nil↔非 nil）
+	Services                  bool
 	Experimental           bool
 	Schema                 bool
 }
@@ -141,6 +143,8 @@ func DiffOptions(a, b Options) OptionsChanges {
 	}
 	if c.Route {
 		c.RouteOnlyRules = routeOnlyRulesChanged(a.Route, b.Route)
+		c.RouteOnlyRulesAndDomainResolver = routeOnlyRulesAndDomainResolverChanged(a.Route, b.Route)
+		c.RouteDefaultDomainResolverChanged = routeDefaultDomainResolverChanged(a.Route, b.Route)
 	}
 	if c.DNS {
 		c.DNSOnlyRules = dnsOnlyRulesChanged(a.DNS, b.DNS)
@@ -171,7 +175,7 @@ func DiffOptions(a, b Options) OptionsChanges {
 }
 
 // routeOnlyRulesChanged 把 Rules / RuleSet 抹平后比较；
-// 如果剩下的字段相等，说明 route 变化仅限可热加载的部分。
+// 如果剩下的字段相等，说明 route 变化仅限可热加载的 rules / rule_set 部分。
 // Final 不在抹平之列：它在 outbound.Manager 创建时被缓存，ReloadRules 不能改。
 func routeOnlyRulesChanged(a, b *RouteOptions) bool {
 	var aOpt, bOpt RouteOptions
@@ -184,6 +188,37 @@ func routeOnlyRulesChanged(a, b *RouteOptions) bool {
 	aOpt.Rules, bOpt.Rules = nil, nil
 	aOpt.RuleSet, bOpt.RuleSet = nil, nil
 	return reflect.DeepEqual(aOpt, bOpt)
+}
+
+// routeOnlyRulesAndDomainResolverChanged 同上但再抹掉 default_domain_resolver。
+// 用作 CanHotReload 的 route gate —— rules / rule_set / default_domain_resolver
+// 都走得通热加载。[nvpn-hotreload]
+func routeOnlyRulesAndDomainResolverChanged(a, b *RouteOptions) bool {
+	var aOpt, bOpt RouteOptions
+	if a != nil {
+		aOpt = *a
+	}
+	if b != nil {
+		bOpt = *b
+	}
+	aOpt.Rules, bOpt.Rules = nil, nil
+	aOpt.RuleSet, bOpt.RuleSet = nil, nil
+	aOpt.DefaultDomainResolver, bOpt.DefaultDomainResolver = nil, nil
+	return reflect.DeepEqual(aOpt, bOpt)
+}
+
+// routeDefaultDomainResolverChanged 单独检查 default_domain_resolver 字段是否变了。
+// hotReload 据此决定是否调 NetworkManager.ReloadDefaultDomainResolver。
+// 注：nil ↔ 非 nil 也算变化（用户加了/删了这个字段）。[nvpn-hotreload]
+func routeDefaultDomainResolverChanged(a, b *RouteOptions) bool {
+	var aD, bD *DomainResolveOptions
+	if a != nil {
+		aD = a.DefaultDomainResolver
+	}
+	if b != nil {
+		bD = b.DefaultDomainResolver
+	}
+	return !reflect.DeepEqual(aD, bD)
 }
 
 // dnsOnlyRulesChanged 同上，针对 DNSOptions。
@@ -229,7 +264,7 @@ func (c OptionsChanges) OnlyRouteChanged() bool {
 
 // CanHotReload 判定是否可以走 ReloadRules + Resource hot-swap 路径：
 //   - 不可热加载字段（log / ntp / cert / services / experimental / schema）均未变
-//   - 若 route 变化必须 RouteOnlyRules=true（仅 rules/rule_set 变）
+//   - 若 route 变化必须 RouteOnlyRulesAndDomainResolver=true（仅 rules/rule_set/default_domain_resolver 变）
 //   - 若 dns 变化必须 DNSOnlyRulesAndServers=true（仅 rules 和/或 servers 变）
 //   - 必须至少有一项实质变化（用 Nothing() 反向判定，保证「仅顺序变」走 no-op 一致）
 //
@@ -238,7 +273,7 @@ func (c OptionsChanges) CanHotReload() bool {
 	if c.Log || c.NTP || c.Certificate || c.Services || c.Experimental || c.Schema {
 		return false
 	}
-	if c.Route && !c.RouteOnlyRules {
+	if c.Route && !c.RouteOnlyRulesAndDomainResolver {
 		return false
 	}
 	if c.DNS && !c.DNSOnlyRulesAndServers {

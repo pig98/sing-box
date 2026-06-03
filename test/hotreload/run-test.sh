@@ -523,6 +523,157 @@ fi
 
 NEW_SB_PID=$POST_T21_PID
 
+# ── T22: WireGuard endpoint hot-add (v12→v15 加 wg-A) ────────────────────
+
+info "[T22] 切到 v15（加 wg-A endpoint）：endpoint hot-add（gVisor 用户态栈）"
+PRE_T22_PID=$NEW_SB_PID
+cp /etc/sb/v15.json $ACTIVE_CFG
+kill -HUP $PRE_T22_PID
+sleep 2
+POST_T22_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T22_PID" = "$POST_T22_PID" ] && kill -0 $POST_T22_PID 2>/dev/null; then
+    pass "T22 wg endpoint hot-add 未触发 stop-restart（PID=$POST_T22_PID 不变）"
+else
+    fail "T22 PID 变了（PRE=$PRE_T22_PID, POST=$POST_T22_PID）"
+fi
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-A 2>/dev/null | grep -q "WireGuard"; then
+    pass "T22b clash-api 能看到新加的 wg-A endpoint"
+else
+    fail "T22b clash-api 看不到 wg-A"
+fi
+
+# ── T23: wg peer 同 public_key，仅 endpoint 地址变（UpdatePeers 快路径） ──
+
+info "[T23] 切到 v16（wg-A peer 同 pub_key、port 改 51820→51821）：UpdatePeers 快路径"
+PRE_T23_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+cp /etc/sb/v16.json $ACTIVE_CFG
+kill -HUP $POST_T22_PID
+sleep 1
+POST_T23_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T22_PID" = "$POST_T23_PID" ] && kill -0 $POST_T23_PID 2>/dev/null; then
+    pass "T23 wg peer endpoint 变化 PID=$POST_T23_PID 不变"
+else
+    fail "T23 PID 变了（PRE=$POST_T22_PID, POST=$POST_T23_PID）"
+fi
+POST_T23_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+if [ "$POST_T23_RELOAD" -gt "$PRE_T23_RELOAD" ]; then
+    pass "T23b 日志含 'peers updated without tunnel restart'（UpdatePeers 快路径生效：$PRE_T23_RELOAD → $POST_T23_RELOAD）"
+else
+    fail "T23b UpdatePeers 快路径未触发（log 没有相应行）"
+    grep -i "wg\|wireguard\|UpdatePeers" $SB_LOG | tail -5
+fi
+
+# ── T24: 添加第二个 peer，allowed_ips 集合变化 → fallback recreate ───────
+
+info "[T24] 切到 v17（wg-A 加第二个 peer + allowed_ips 集合变化）：fallback recreate"
+PRE_T24_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
+cp /etc/sb/v17.json $ACTIVE_CFG
+kill -HUP $POST_T23_PID
+sleep 2
+POST_T24_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T23_PID" = "$POST_T24_PID" ] && kill -0 $POST_T24_PID 2>/dev/null; then
+    pass "T24 wg endpoint modify（allowed_ips 变）PID=$POST_T24_PID 不变（hot-reload 路径）"
+else
+    fail "T24 PID 变了（PRE=$POST_T23_PID, POST=$POST_T24_PID）"
+fi
+POST_T24_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
+if [ "$POST_T24_RECREATE" -gt "$PRE_T24_RECREATE" ]; then
+    pass "T24b 日志含 'UpdatePeers failed, falling back to full recreate'（allowed_ips union 变 → 整体 recreate）"
+else
+    fail "T24b 没看到 fallback recreate 日志"
+fi
+
+# ── T25: 修改第二个 peer 的 endpoint，allowed_ips 不变 → UpdatePeers ───
+
+info "[T25] 切到 v18（wg-A 第二个 peer port 改 51822→51823）：UpdatePeers 快路径"
+PRE_T25_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+cp /etc/sb/v18.json $ACTIVE_CFG
+kill -HUP $POST_T24_PID
+sleep 1
+POST_T25_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T24_PID" = "$POST_T25_PID" ] && kill -0 $POST_T25_PID 2>/dev/null; then
+    pass "T25 PID=$POST_T25_PID 不变"
+else
+    fail "T25 PID 变了（PRE=$POST_T24_PID, POST=$POST_T25_PID）"
+fi
+POST_T25_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+if [ "$POST_T25_RELOAD" -gt "$PRE_T25_RELOAD" ]; then
+    pass "T25b 日志含 'peers updated without tunnel restart'（多 peer 也走 UpdatePeers）"
+else
+    fail "T25b UpdatePeers 没触发"
+fi
+
+# ── T26: 添加第二个 wg endpoint (wg-B) → endpoint hot-add ─────────────
+
+info "[T26] 切到 v19（加 wg-B endpoint）：第二个 endpoint hot-add"
+PRE_T26_PID=$POST_T25_PID
+cp /etc/sb/v19.json $ACTIVE_CFG
+kill -HUP $PRE_T26_PID
+sleep 2
+POST_T26_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T26_PID" = "$POST_T26_PID" ] && kill -0 $POST_T26_PID 2>/dev/null; then
+    pass "T26 第二个 wg endpoint hot-add PID=$POST_T26_PID 不变"
+else
+    fail "T26 PID 变了（PRE=$PRE_T26_PID, POST=$POST_T26_PID）"
+fi
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-B 2>/dev/null | grep -q "WireGuard"; then
+    pass "T26b clash-api 能看到新加的 wg-B endpoint"
+else
+    fail "T26b clash-api 看不到 wg-B"
+fi
+# wg-A 仍在
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-A 2>/dev/null | grep -q "WireGuard"; then
+    pass "T26c wg-A 没受影响仍然存在"
+else
+    fail "T26c wg-A 居然不见了"
+fi
+
+# ── T27: 删除 wg-B → endpoint hot-remove ───────────────────────────────
+
+info "[T27] 切回 v18（删 wg-B）：endpoint hot-remove"
+cp /etc/sb/v18.json $ACTIVE_CFG
+kill -HUP $POST_T26_PID
+sleep 1
+POST_T27_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T26_PID" = "$POST_T27_PID" ] && kill -0 $POST_T27_PID 2>/dev/null; then
+    pass "T27 wg-B hot-remove PID=$POST_T27_PID 不变"
+else
+    fail "T27 PID 变了（PRE=$POST_T26_PID, POST=$POST_T27_PID）"
+fi
+if ! curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-B 2>/dev/null | grep -q "WireGuard"; then
+    pass "T27b clash-api 不见 wg-B（hot-remove 生效）"
+else
+    fail "T27b wg-B 仍可查到"
+fi
+
+# ── T28: modify wg-A 非 peers 字段（mtu）→ wireguardOnlyPeersChanged=false → 直接 Create-replace ──
+
+info "[T28] 切到 v20（wg-A 加 mtu 字段）：非 peers 字段变 → 直接 Endpoint.Create 全量替换"
+PRE_T28_UPDATE=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+cp /etc/sb/v20.json $ACTIVE_CFG
+kill -HUP $POST_T27_PID
+sleep 2
+POST_T28_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T27_PID" = "$POST_T28_PID" ] && kill -0 $POST_T28_PID 2>/dev/null; then
+    pass "T28 wg-A mtu modify PID=$POST_T28_PID 不变（hot-reload 路径，不是 stop-restart）"
+else
+    fail "T28 PID 变了（PRE=$POST_T27_PID, POST=$POST_T28_PID）"
+fi
+POST_T28_UPDATE=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+# 非 peers 字段变 → wireguardOnlyPeersChanged 返回 false → 不应该走 UpdatePeers
+if [ "$POST_T28_UPDATE" = "$PRE_T28_UPDATE" ]; then
+    pass "T28b 非 peers 字段变没触发 UpdatePeers 快路径（正确：走 Endpoint.Create 全量替换）"
+else
+    fail "T28b 错误触发 UpdatePeers（应该是 fallback）"
+fi
+if curl -s --max-time 2 http://127.0.0.1:9091/proxies/wg-A 2>/dev/null | grep -q "WireGuard"; then
+    pass "T28c modify 后 wg-A 仍在"
+else
+    fail "T28c wg-A 不见了"
+fi
+
+NEW_SB_PID=$POST_T28_PID
+
 # ── cleanup ────────────────────────────────────────────────────────────────
 
 info "清理..."

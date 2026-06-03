@@ -1,0 +1,31 @@
+# wg-endpoint-scale-bench：每个 endpoint 一个 peer 的规模 benchmark 镜像。
+# 跟 Dockerfile（单 endpoint N peer）配对使用。
+#
+# 用法（dep/sing-box 内）：
+#   docker build -f test/wgbench/Dockerfile.endpoint-scale -t sb-wgbench-epscale .
+#   docker run --rm --cpus 4 --memory 8g sb-wgbench-epscale
+#   docker run --rm -e ENDPOINTS_LIST="1000 10000" sb-wgbench-epscale
+
+# ── build stage ────────────────────────────────────────────────────────────
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build \
+    -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme,with_gvisor" \
+    -o /usr/local/bin/sing-box-nvpn \
+    ./cmd/sing-box/
+RUN cd test && go build \
+    -o /usr/local/bin/wg-bench-gen \
+    ./wgbench/cmd/wg-bench-gen
+
+# ── run stage ──────────────────────────────────────────────────────────────
+FROM alpine:3.19
+RUN apk add --no-cache bash coreutils procps gawk
+COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
+COPY --from=build /usr/local/bin/wg-bench-gen /usr/local/bin/wg-bench-gen
+COPY test/wgbench/run-bench-endpoint-scale.sh /usr/local/bin/run-bench-endpoint-scale.sh
+RUN chmod +x /usr/local/bin/run-bench-endpoint-scale.sh
+CMD ["/usr/local/bin/run-bench-endpoint-scale.sh"]

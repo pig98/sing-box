@@ -162,12 +162,85 @@ n,setup_ms,slab_delta_mb,idle_cpu_pct,idle_delta,reload_ms,keepalive_cpu_pct,kee
 |---|---|
 | `Dockerfile` | sing-box bench 镜像（multi-stage：sing-box-nvpn + wg-bench-gen） |
 | `Dockerfile.kernel` | kernel WG bench 镜像（wireguard-tools + iproute2 + wg-bench-gen） |
-| `Dockerfile.scale-traffic` | **N peer + K active 真握手 + 持续流量 + delta reload 测试镜像** |
-| `cmd/wg-bench-gen/main.go` | 参数化生成 sing-box JSON 或 wg-quick conf（同一份 deterministic keypair）；`-active-peers K` 让前 K peer 用真 server 派生 key + 真 endpoint + route rule |
-| `run-bench.sh` | sing-box bench 编排（idle/配置/reload，无流量） |
+| `Dockerfile.scale-traffic` | N peer + K active 真握手 + 持续流量 + delta reload 测试镜像 |
+| `Dockerfile.endpoint-scale` | **N endpoint × 1 peer 规模测试镜像**（验证 multi-endpoint 内存成本） |
+| `cmd/wg-bench-gen/main.go` | 参数化生成 sing-box JSON 或 wg-quick conf；`-active-peers K`（多 peer active）；`-endpoints N`（每 endpoint 1 peer，独立 gVisor stack） |
+| `run-bench.sh` | sing-box bench 编排（单 endpoint N peer，idle） |
 | `run-bench-kernel.sh` | kernel WG bench 编排 |
-| `run-bench-scale-traffic.sh` | **scale-traffic bench 编排**：每个 N 起 wg-test-server K 个、起 sing-box、K 真 curl 50KB/s、SIGHUP 走 delta path 两次、验所有 K 个流不断 |
+| `run-bench-scale-traffic.sh` | scale-traffic bench 编排（N peer + K 真流量 + delta reload） |
+| `run-bench-endpoint-scale.sh` | **endpoint-scale bench 编排**（N endpoint × 1 peer，测内存上限） |
 | `README.md` | 本文件 |
+
+---
+
+## endpoint-scale bench：N endpoint × 1 peer（multi-tag 分流场景）
+
+回答 "5w 个 endpoint 每个 1 peer 行不行" 的问题。**结论：不行**，单 endpoint 多 peer 才是规模化的正确架构。
+
+### 拓扑
+
+```
+sing-box config:
+  endpoints:
+    - wg-000000: 独立 private_key + 1 dummy peer (endpoint=127.0.0.1:9)
+    - wg-000001: 独立 private_key + 1 dummy peer
+    - ... × N
+```
+
+每个 endpoint 一个完整的 gVisor netstack + wireguard-go device + 一堆 goroutine。没有真流量，纯测**配置驻留**的固定成本。
+
+### 跑
+
+```bash
+docker build -f test/wgbench/Dockerfile.endpoint-scale -t sb-wgbench-epscale .
+docker run --rm --cpus 4 --memory 8g sb-wgbench-epscale
+# 自定义 N 列表（避开 OOM）
+docker run --rm --cpus 4 --memory 8g -e ENDPOINTS_LIST="100 500 1000" sb-wgbench-epscale
+```
+
+参数：`ENDPOINTS_LIST` / `SETTLE_SEC` / `CPU_SAMPLE_SEC` / `RELOAD_TIMEOUT_SEC` / `SB_STARTUP_TIMEOUT_SEC`。
+
+### 4c/8g 实测（2026-06-03）
+
+```
+n_endpoints,startup_ms,rss_mb,idle_cpu_pct,reload_ms
+100,1638,683,0.0,591
+500,6989,3329,0.0,2934
+1000,13272,6737,1.4,118796
+2000,28926,13133,166.0,DIED        # OOM killed during reload (即使 --memory 16g)
+```
+
+reload 测的是 v1→v2 改 mtu（每个 endpoint 走 `Endpoint.Create` 全量重建），所以 reload 是 N × per-endpoint-recreate 成本，跟 B14j peer-level delta 无关。
+
+### 关键观察
+
+1. **每 endpoint ~6.6 MB**（线性扩张，4 个数据点都一致）。这是 gVisor netstack + WG device + 多个 goroutine（每 endpoint 至少 4-5 个 worker）+ Go GC overhead 摊出来的固定成本。
+
+2. **对比单 endpoint 多 peer 内存效率**：
+
+   | 模式 | 5w "槽位" 内存成本 |
+   |---|---|
+   | 1 endpoint × 5w peer | 1.7 GB（每 peer ~34 KB） |
+   | 5w endpoint × 1 peer | **~325 GB**（每 endpoint ~6.6 MB） |
+
+   差距 **~200x**。multi-endpoint 是规模化的反模式。
+
+3. **reload 时长在 multi-endpoint 模式下灾难性**：1000 endpoint × mtu 改一次 = **2 分钟**主线程阻塞。每个 endpoint 都得 close 老 gVisor + 起新 gVisor。B14j delta path 只在单 endpoint 多 peer 模式下有效，跨 endpoint 没有等价的 fast path（每个都是独立 Endpoint.Create）。
+
+4. **4c/8g 实际容量上限**：~**1000 endpoint**（6.7 GB RSS 已经擦内存边、reload 接近 2 分钟）。2000 endpoint 在 reload 时 OOM（即使 docker memory 给到 16g 也 killed，可能是 reload 期间临时 double allocate）。
+
+### 决策影响
+
+对应到之前讨论的 "客户端多 tag 分流" 场景（[§方案 B](../../../docs/sing-box-hot-reload.md#157-对比小结--部署选型决策)）：
+
+| tag 数 | 推荐方案 |
+|---|---|
+| **< 50 tag** | 直接 multi-endpoint（每 tag 一个 endpoint）—— 内存 < 350 MB，可接受 |
+| **50-500 tag** | multi-endpoint 仍可，但内存 > 3 GB、reload 时长 > 3 s。要权衡 |
+| **500+ tag** | **必须换 single-endpoint-many-peers + 服务端 source-IP 分流** |
+| **5000+ tag** | 同上，且服务端最好上 kernel WG（peer 数过万时） |
+
+写得明确点：**multi-endpoint 分流是有上限的设计，500+ tag 必须重构成 single-endpoint 模式**。原方案 B（"每 tag 一个 endpoint"）只适合 tag 数有限的客户端场景。
 
 ---
 

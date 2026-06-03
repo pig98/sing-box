@@ -63,6 +63,7 @@ type endpointJSON struct {
 	System     bool       `json:"system"`
 	PrivateKey string     `json:"private_key"`
 	Address    []string   `json:"address"`
+	MTU        int        `json:"mtu,omitempty"`
 	Peers      []peerJSON `json:"peers"`
 }
 
@@ -185,6 +186,65 @@ func writeSingbox(out string, clientPrivB64 string, peers []peerSpec, scaleMode 
 	return enc.Encode(cfg)
 }
 
+// writeEndpointsSingbox 生成 endpoint-scale 模式的 config：N 个 endpoint，每个 1 dummy peer。
+//
+// 每个 endpoint:
+//   - 独立 private_key（sha256("ep-{seed}-{idx}-priv") 派生）
+//   - tag = wg-{idx:06d}（保证字符串有序、好定位）
+//   - 共享 inner address 10.255.255.254/8（每个 endpoint 有自己独立的 gVisor stack，
+//     address 不冲突）
+//   - 1 个 dummy peer：pubkey 派生，endpoint=127.0.0.1:9 (UDP discard)，
+//     allowed_ips=10.{idx_high}.{idx_low}.0/24（每个 endpoint 内部唯一即可，跨 endpoint 不冲突，
+//     因为各自 gVisor stack 独立）
+//   - keepalive 由 -keepalive 控制
+//   - mtu 由 -endpoint-mtu 控制（0 = 不写 mtu 字段，sing-box 默认 1408）
+//
+// 没 route.rules（这个 bench 不测路由）。
+// [nvpn-hotreload endpoint-scale bench]
+func writeEndpointsSingbox(out string, n int, seed string, keepalive, endpointMTU int) error {
+	endpoints := make([]endpointJSON, n)
+	for i := 0; i < n; i++ {
+		priv := privFromSeed(seed+"-ep-priv", i)
+		remotePriv := privFromSeed(seed+"-ep-remote", i)
+		remotePub := pubFromPriv(remotePriv)
+		allowedIP := fmt.Sprintf("10.%d.%d.0/24", (i>>8)&0xff, i&0xff)
+		endpoints[i] = endpointJSON{
+			Type:       "wireguard",
+			Tag:        fmt.Sprintf("wg-%06d", i),
+			System:     false,
+			PrivateKey: base64.StdEncoding.EncodeToString(priv),
+			Address:    []string{"10.255.255.254/8"},
+			MTU:        endpointMTU,
+			Peers: []peerJSON{{
+				PublicKey:                   base64.StdEncoding.EncodeToString(remotePub),
+				Address:                     "127.0.0.1",
+				Port:                        9, // UDP discard
+				AllowedIPs:                  []string{allowedIP},
+				PersistentKeepaliveInterval: keepalive,
+			}},
+		}
+	}
+	cfg := configJSON{
+		Log: logJSON{Level: "info", Timestamp: true},
+		Inbounds: []inboundJSON{
+			{Type: "mixed", Tag: "in", Listen: "127.0.0.1", ListenPort: 7890},
+		},
+		Outbounds: []outboundJSON{
+			{Type: "direct", Tag: "direct"},
+		},
+		Endpoints: endpoints,
+		Route:     routeJSON{Final: "direct"},
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	return enc.Encode(cfg)
+}
+
 func writeWGQuick(out string, clientPrivB64 string, peers []peerSpec) error {
 	f, err := os.Create(out)
 	if err != nil {
@@ -231,7 +291,7 @@ func scaleServerPub(idx int) string {
 }
 
 func main() {
-	n := flag.Int("n", 100, "number of peers")
+	n := flag.Int("n", 100, "number of peers (single-endpoint mode) — ignored when -endpoints > 0")
 	seed := flag.String("seed", "bench", "seed for deterministic key derivation")
 	keepalive := flag.Int("keepalive", 0, "persistent_keepalive_interval (s), 0 = disabled")
 	format := flag.String("format", "singbox", "output format: singbox | wgquick")
@@ -240,7 +300,30 @@ func main() {
 		"scale-traffic mode: first K peers use real server keys (must match wg-test-server -peer-count K), get real endpoint=127.0.0.1:(51901+idx) + allowed_ips=10.100.idx.0/24 + route rule 10.100.0.0/16→wg endpoint; remaining N-K peers are dummies")
 	keepaliveActive := flag.Int("keepalive-active", -1,
 		"scale-traffic mode: keepalive override for the first K active peers; -1 = use -keepalive value")
+	endpoints := flag.Int("endpoints", 0,
+		"endpoint-scale mode: generate N WireGuard endpoints, each with its own private_key + 1 dummy peer. 0 = disabled (use single-endpoint -n mode)")
+	endpointMTU := flag.Int("endpoint-mtu", 0,
+		"endpoint-scale mode: per-endpoint MTU (0 = default). Use a non-zero value in v2 to trigger Endpoint.Create per endpoint on reload (testing modify path)")
 	flag.Parse()
+
+	// 互斥：-endpoints 跟 -n 不能同时用
+	if *endpoints > 0 {
+		if *activePeers > 0 {
+			fmt.Fprintln(os.Stderr, "-endpoints mode does not support -active-peers (only dummy peers)")
+			os.Exit(2)
+		}
+		if *endpoints > 5_000_000 {
+			fmt.Fprintf(os.Stderr, "endpoints out of range: %d\n", *endpoints)
+			os.Exit(2)
+		}
+		if err := writeEndpointsSingbox(*out, *endpoints, *seed, *keepalive, *endpointMTU); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s: %v\n", *out, err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "generated mode=endpoints n=%d keepalive=%d mtu=%d → %s\n",
+			*endpoints, *keepalive, *endpointMTU, *out)
+		return
+	}
 
 	if *n < 1 || *n > 5_000_000 {
 		fmt.Fprintf(os.Stderr, "n out of range: %d\n", *n)

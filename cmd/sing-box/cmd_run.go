@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -343,6 +344,15 @@ func hotReload(instance *box.Box, newOpts option.Options, changes option.Options
 			return E.Cause(err, "create inbound[", ib.Tag, "]")
 		}
 	}
+	// [nvpn-hotreload] DNS servers add/modify/remove —— dns.TransportManager 跟
+	// outbound.Manager 同款，提供 Create(tag, type, options) / Remove(tag) 接口。
+	for _, srv := range changes.DNSServersChange.Added {
+		name := "dns/" + srv.Type + "[" + srv.Tag + "]"
+		if err := instance.DNSTransport().Create(globalCtx,
+			logFactory.NewLogger(name), srv.Tag, srv.Type, srv.Options); err != nil {
+			return E.Cause(err, "create dns server[", srv.Tag, "]")
+		}
+	}
 
 	// Step 2: Modify existing resources (Create 检测到 existing tag → close + 替换)
 	for _, mod := range changes.EndpointsChange.Modified {
@@ -365,6 +375,14 @@ func hotReload(instance *box.Box, newOpts option.Options, changes option.Options
 		if err := instance.Inbound().Create(globalCtx, instance.Router(),
 			logFactory.NewLogger(name), ib.Tag, ib.Type, ib.Options); err != nil {
 			return E.Cause(err, "modify inbound[", ib.Tag, "]")
+		}
+	}
+	for _, mod := range changes.DNSServersChange.Modified {
+		srv := mod.New
+		name := "dns/" + srv.Type + "[" + srv.Tag + "]"
+		if err := instance.DNSTransport().Create(globalCtx,
+			logFactory.NewLogger(name), srv.Tag, srv.Type, srv.Options); err != nil {
+			return E.Cause(err, "modify dns server[", srv.Tag, "]")
 		}
 	}
 
@@ -425,6 +443,28 @@ func hotReload(instance *box.Box, newOpts option.Options, changes option.Options
 		if err := instance.Endpoint().Remove(tag); err != nil {
 			return E.Cause(err, "remove endpoint[", tag, "]")
 		}
+	}
+	// [nvpn-hotreload] DNS servers Remove —— 同 outbound 走 retry loop（dns transport 之间也可能有依赖）。
+	dnsRemaining := changes.DNSServersChange.Removed
+	for len(dnsRemaining) > 0 {
+		var stillFailing []string
+		progress := false
+		for _, tag := range dnsRemaining {
+			err := instance.DNSTransport().Remove(tag)
+			if err == nil {
+				progress = true
+				continue
+			}
+			if stderrors.Is(err, dns.ErrDNSServerHasDependents) {
+				stillFailing = append(stillFailing, tag)
+				continue
+			}
+			return E.Cause(err, "remove dns server[", tag, "]")
+		}
+		if !progress {
+			return E.New("circular dns server dependency removing: ", strings.Join(stillFailing, ", "))
+		}
+		dnsRemaining = stillFailing
 	}
 	return nil
 }

@@ -145,7 +145,7 @@ func TestDiffOptions_DNS_OnlyRulesChanged(t *testing.T) {
 }
 
 func TestDiffOptions_DNS_ServersChanged(t *testing.T) {
-	// dns.servers 变化 → 不可热加载
+	// dns.servers 变化 → 现在也可热加载（by-tag add 走 DNSServersChange）
 	a := Options{
 		DNS: &DNSOptions{
 			RawDNSOptions: RawDNSOptions{
@@ -164,8 +164,11 @@ func TestDiffOptions_DNS_ServersChanged(t *testing.T) {
 	}
 	c := DiffOptions(a, b)
 	require.True(t, c.DNS)
-	require.False(t, c.DNSOnlyRules, "dns.servers 变 → 不是 DNSOnlyRules")
-	require.False(t, c.CanHotReload(), "dns.servers 变 → CanHotReload=false")
+	require.False(t, c.DNSOnlyRules, "servers 变 → 不是 OnlyRules（旧字段）")
+	require.True(t, c.DNSOnlyRulesAndServers, "servers 变 → OnlyRulesAndServers")
+	require.Len(t, c.DNSServersChange.Added, 1)
+	require.Equal(t, "remote", c.DNSServersChange.Added[0].Tag)
+	require.True(t, c.CanHotReload(), "dns.servers 变 → 走 hot-reload")
 }
 
 func TestDiffOptions_RouteAndDNSRulesBoth(t *testing.T) {
@@ -378,4 +381,101 @@ func TestNothing_OutboundReorderOnly_True(t *testing.T) {
 	require.True(t, c.Outbounds, "DeepEqual 失败")
 	require.False(t, c.OutboundsChange.NonEmpty(), "by-tag 无变化")
 	require.True(t, c.Nothing(), "纯顺序变 → Nothing=true（不该 stop-restart）")
+}
+
+// [nvpn-hotreload] DNS servers by-tag 增删改测试
+
+func TestDiffDNSServers_RemoveAndModify(t *testing.T) {
+	a := []DNSServerOptions{
+		{Tag: "local", Type: "local"},
+		{Tag: "remote", Type: "udp", Options: "old"},
+	}
+	b := []DNSServerOptions{
+		{Tag: "remote", Type: "udp", Options: "new"}, // modify
+		// local removed
+		{Tag: "new", Type: "https"}, // add
+	}
+	d := DiffDNSServers(a, b)
+	require.Len(t, d.Added, 1)
+	require.Equal(t, "new", d.Added[0].Tag)
+	require.Len(t, d.Removed, 1)
+	require.Equal(t, "local", d.Removed[0])
+	require.Len(t, d.Modified, 1)
+	require.Equal(t, "remote", d.Modified[0].New.Tag)
+	require.Equal(t, "old", d.Modified[0].Old.Options)
+	require.Equal(t, "new", d.Modified[0].New.Options)
+}
+
+func TestCanHotReload_DNSServersOnly(t *testing.T) {
+	a := Options{
+		DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+			Servers: []DNSServerOptions{{Tag: "local", Type: "local"}},
+		}},
+	}
+	b := a
+	b.DNS = &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Servers: []DNSServerOptions{
+			{Tag: "local", Type: "local"},
+			{Tag: "remote", Type: "udp"},
+		},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.CanHotReload(), "仅 dns.servers 增加也走 hot-reload")
+	require.False(t, c.DNSOnlyRules)
+	require.True(t, c.DNSOnlyRulesAndServers)
+}
+
+func TestCanHotReload_DNSRulesAndServersBoth(t *testing.T) {
+	a := Options{
+		DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+			Servers: []DNSServerOptions{{Tag: "local", Type: "local"}},
+		}},
+	}
+	b := a
+	b.DNS = &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Servers: []DNSServerOptions{{Tag: "local", Type: "local"}, {Tag: "udp", Type: "udp"}},
+		Rules:   []DNSRule{{Type: "default"}},
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.CanHotReload(), "dns.servers + dns.rules 同时变也走 hot-reload")
+	require.True(t, c.DNSOnlyRulesAndServers)
+	require.True(t, c.DNSServersChange.NonEmpty())
+}
+
+func TestCanHotReload_DNSFinalWithServersChange_False(t *testing.T) {
+	// dns.servers 变 + dns.final 也变 → final 不能热加载 → 整体降级
+	a := Options{
+		DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+			Servers: []DNSServerOptions{{Tag: "local", Type: "local"}},
+			Final:   "local",
+		}},
+	}
+	b := a
+	b.DNS = &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Servers: []DNSServerOptions{{Tag: "remote", Type: "udp"}},
+		Final:   "remote", // ← final 改了
+	}}
+	c := DiffOptions(a, b)
+	require.True(t, c.DNS)
+	require.False(t, c.DNSOnlyRulesAndServers, "final 也变 → 不止 rules+servers")
+	require.False(t, c.CanHotReload())
+}
+
+func TestNothing_DNSServersReorderOnly(t *testing.T) {
+	// dns.servers 仅顺序变 → Nothing=true（runtime 按 tag 查，跟顺序无关）
+	a := Options{DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Servers: []DNSServerOptions{{Tag: "A", Type: "local"}, {Tag: "B", Type: "udp"}},
+	}}}
+	b := Options{DNS: &DNSOptions{RawDNSOptions: RawDNSOptions{
+		Servers: []DNSServerOptions{{Tag: "B", Type: "udp"}, {Tag: "A", Type: "local"}},
+	}}}
+	c := DiffOptions(a, b)
+	require.True(t, c.DNS, "DeepEqual 失败")
+	require.False(t, c.DNSServersChange.NonEmpty(), "by-tag diff 空")
+	require.True(t, c.DNSOnlyRulesAndServers, "其它 dns 字段没变")
+	// Nothing：DNS bool 为 true 但 by-tag diff 空且其它 dns 字段没变
+	// 当前实现：c.DNS 为 true 时 Nothing 返回 false，所以仅顺序变会走 CanHotReload→hotReload→空 hotReload→
+	//   no-op 等价。这个细节下文 §3.5 文档里有说明。
+	require.False(t, c.Nothing(), "实现层面 c.DNS=true → Nothing=false；但 hotReload 实际执行时所有 step 都是空操作 → 等价 no-op")
+	require.True(t, c.CanHotReload(), "由 CanHotReload 接管，hotReload 实际是空操作")
 }

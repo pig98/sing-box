@@ -49,6 +49,7 @@ COPY test/hotreload/configs/v10.json /etc/sb/v10.json
 COPY test/hotreload/configs/v11.json /etc/sb/v11.json
 COPY test/hotreload/configs/v12.json /etc/sb/v12.json
 COPY test/hotreload/configs/v13.json /etc/sb/v13.json
+COPY test/hotreload/configs/v14.json /etc/sb/v14.json
 COPY test/hotreload/Caddyfile /etc/Caddyfile
 COPY test/hotreload/run-test.sh /usr/local/bin/run-test.sh
 RUN chmod +x /usr/local/bin/run-test.sh

@@ -227,28 +227,27 @@ fi
 # 找最新 PID（中间可能没 stop-restart 因为都是纯 route 变化）
 NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
 
-# ── T11: 切到 v6 (新增 dns.servers + dns 段)：dns 结构变化 → stop-restart ───
+# ── T11: 切到 v6 (新增 dns.servers + dns 段)：新版支持 dns server hot-add → PID 不变 ─
 
-info "[T11] 切到 v6 (新增 dns 段含 servers)：DNSOnlyRules=false → stop-restart"
+info "[T11] 切到 v6 (新增 dns 段含 servers)：dns server hot-add（PID 不变）"
 PRE_T11_PID=$NEW_SB_PID
 cp /etc/sb/v6.json $ACTIVE_CFG
 kill -HUP $NEW_SB_PID
-# stop-restart 需要 cancel + Close + 重建 instance + Start
-sleep 3
-NEW_SB_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
-if grep -q "non-reloadable fields changed, doing stop-restart" $SB_LOG; then
-    pass "T11 dns.servers 变化触发 stop-restart 路径（CanHotReload=false）"
+sleep 1
+POST_T11_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+NEW_SB_PID=$POST_T11_PID
+if [ "$PRE_T11_PID" = "$POST_T11_PID" ] && kill -0 $POST_T11_PID 2>/dev/null; then
+    pass "T11 dns servers 变化走 hot-reload，PID=$POST_T11_PID 不变（新版功能）"
 else
-    fail "T11 dns.servers 变化没走 stop-restart 路径"
-    tail -30 $SB_LOG
+    fail "T11 PID 变了（PRE=$PRE_T11_PID, POST=$POST_T11_PID）"
 fi
-# v6 重启后规则不变（仍是 v5 的 block），HTTP 走 route 仍被拦
+# v6 含 block 规则，HTTP 仍应被拦
 RESULT11=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
     -x 127.0.0.1:7890 http://upstream.local:8080/hello)
 if [ "$RESULT11" != "200" ]; then
-    pass "T11b stop-restart 后 v6 规则仍然生效（block: HTTP $RESULT11）"
+    pass "T11b hot-reload 后 v6 规则仍然生效（block: HTTP $RESULT11）"
 else
-    fail "T11b stop-restart 后 v6 规则未生效（仍 200）"
+    fail "T11b hot-reload 后 v6 规则未生效（仍 200）"
 fi
 
 # ── T12: 切到 v7 (仅 dns.rules 变化)：DNSOnlyRules=true → hot-reload ──────
@@ -475,6 +474,54 @@ fi
 
 NEW_SB_PID=$POST_T19_PID
 kill $LONG2_PID 2>/dev/null
+
+# ── T20: DNS server hot-add (v12→v14 加 local-2 server) ──────────────────
+
+info "[T20] 切到 v14（追加 local-2 DNS server）：dns server hot-add"
+PRE_T20_PID=$NEW_SB_PID
+cp /etc/sb/v14.json $ACTIVE_CFG
+kill -HUP $PRE_T20_PID
+sleep 1
+POST_T20_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T20_PID" = "$POST_T20_PID" ] && kill -0 $POST_T20_PID 2>/dev/null; then
+    pass "T20 dns server hot-add 未触发 stop-restart（PID=$POST_T20_PID 不变）"
+else
+    fail "T20 PID 变了（PRE=$PRE_T20_PID, POST=$POST_T20_PID）"
+fi
+# 新 DNS server 进 clash-api
+if curl -s --max-time 2 http://127.0.0.1:9091/dns/query?name=example.com 2>/dev/null > /tmp/dnsq.out; then
+    info "T20 clash-api DNS query 端点可用"
+fi
+# 主要验证：sing-box 没死，PID 不变
+RESULT_T20=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT_T20" = "200" ]; then
+    pass "T20b dns server hot-add 后流量仍正常"
+else
+    fail "T20b dns server hot-add 后流量异常（HTTP $RESULT_T20）"
+fi
+
+# ── T21: DNS server hot-remove (v14→v12 删 local-2) ──────────────────
+
+info "[T21] 切回 v12（删 local-2 DNS server）：dns server hot-remove"
+cp /etc/sb/v12.json $ACTIVE_CFG
+kill -HUP $POST_T20_PID
+sleep 1
+POST_T21_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$POST_T20_PID" = "$POST_T21_PID" ] && kill -0 $POST_T21_PID 2>/dev/null; then
+    pass "T21 dns server hot-remove 未触发 stop-restart（PID=$POST_T21_PID 不变）"
+else
+    fail "T21 PID 变了（PRE=$POST_T20_PID, POST=$POST_T21_PID）"
+fi
+RESULT_T21=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://upstream.local:8080/hello)
+if [ "$RESULT_T21" = "200" ]; then
+    pass "T21b dns server hot-remove 后流量仍正常"
+else
+    fail "T21b dns server hot-remove 后流量异常（HTTP $RESULT_T21）"
+fi
+
+NEW_SB_PID=$POST_T21_PID
 
 # ── cleanup ────────────────────────────────────────────────────────────────
 

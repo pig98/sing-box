@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	stderrors "errors"
 	"io"
 	"os"
 	"strings"
@@ -17,6 +18,10 @@ import (
 )
 
 var _ adapter.DNSTransportManager = (*TransportManager)(nil)
+
+// ErrDNSServerHasDependents 由 Remove 返回，表示有其它 DNS server 还引用着目标 tag。
+// 调用方可用 errors.Is 判断后做 retry（先删 dependent 后删 dependency）。[nvpn-hotreload]
+var ErrDNSServerHasDependents = stderrors.New("dns server has dependents")
 
 type TransportManager struct {
 	logger                   log.ContextLogger
@@ -224,7 +229,7 @@ func (m *TransportManager) Remove(tag string) error {
 	}
 	dependBy := m.dependByTag[tag]
 	if len(dependBy) > 0 {
-		return E.New("server[", tag, "] is depended by ", strings.Join(dependBy, ", "))
+		return E.Cause(ErrDNSServerHasDependents, "server[", tag, "] is depended by ", strings.Join(dependBy, ", "))
 	}
 	dependencies := transport.Dependencies()
 	for _, dependency := range dependencies {
@@ -274,6 +279,17 @@ func (m *TransportManager) Create(ctx context.Context, logger log.ContextLogger,
 			panic("invalid inbound index")
 		}
 		m.transports = append(m.transports[:existsIndex], m.transports[existsIndex+1:]...)
+		// [nvpn-hotreload] 替换 existing tag 时清掉 OLD transport 在 dependByTag 里的反向引用，
+		// 否则反复 modify 同一 tag 会让 dependByTag 无限累积；同 outbound.Manager B14a 修复。
+		oldDependencies := existsTransport.Dependencies()
+		for _, dependency := range oldDependencies {
+			m.dependByTag[dependency] = common.Filter(m.dependByTag[dependency], func(it string) bool {
+				return it != tag
+			})
+			if len(m.dependByTag[dependency]) == 0 {
+				delete(m.dependByTag, dependency)
+			}
+		}
 	}
 	m.transports = append(m.transports, transport)
 	m.transportByTag[tag] = transport

@@ -93,24 +93,33 @@ func DiffEndpoints(old, new []Endpoint) ResourceChange[Endpoint] {
 	return diffByTag(old, new, func(o Endpoint) string { return o.Tag })
 }
 
+// DiffDNSServers 同上，针对 dns.servers。dns.TransportManager 同 outbound.Manager
+// 一样有 Create(tag, type, options) / Remove(tag) 接口，所以 dns.servers 也能
+// by-tag 热加载（不止 dns.rules）。[nvpn-hotreload]
+func DiffDNSServers(old, new []DNSServerOptions) ResourceChange[DNSServerOptions] {
+	return diffByTag(old, new, func(o DNSServerOptions) string { return o.Tag })
+}
+
 // OptionsChanges 记录两份 Options 间哪些 top-level 字段变了
 type OptionsChanges struct {
-	Log             bool
-	DNS             bool // dns 任意字段变化
-	DNSOnlyRules    bool // dns 变化仅限 rules
-	NTP             bool
-	Certificate     bool
-	Endpoints       bool                     // endpoint 切片任意变化（含顺序）
-	EndpointsChange ResourceChange[Endpoint] // [nvpn-hotreload] by-tag 增量
-	Inbounds        bool
-	InboundsChange  ResourceChange[Inbound] // [nvpn-hotreload]
-	Outbounds       bool
-	OutboundsChange ResourceChange[Outbound] // [nvpn-hotreload]
-	Route           bool                     // route 任意字段变化
-	RouteOnlyRules  bool                     // route 变化仅限 rules / rule_set
-	Services        bool
-	Experimental    bool
-	Schema          bool
+	Log                   bool
+	DNS                   bool // dns 任意字段变化
+	DNSOnlyRules          bool // dns 变化仅限 rules（向后兼容字段）
+	DNSOnlyRulesAndServers bool // dns 变化仅限 rules + servers（可热加载的更宽范围）
+	DNSServersChange      ResourceChange[DNSServerOptions] // dns.servers by-tag 增量
+	NTP                   bool
+	Certificate           bool
+	Endpoints             bool                     // endpoint 切片任意变化（含顺序）
+	EndpointsChange       ResourceChange[Endpoint] // by-tag 增量
+	Inbounds              bool
+	InboundsChange        ResourceChange[Inbound] // [nvpn-hotreload]
+	Outbounds             bool
+	OutboundsChange       ResourceChange[Outbound] // [nvpn-hotreload]
+	Route                 bool                     // route 任意字段变化
+	RouteOnlyRules        bool                     // route 变化仅限 rules / rule_set
+	Services              bool
+	Experimental          bool
+	Schema                bool
 }
 
 // DiffOptions 计算 OptionsChanges。RawMessage 字段被忽略（它是输入侧原始 JSON，
@@ -134,6 +143,15 @@ func DiffOptions(a, b Options) OptionsChanges {
 	}
 	if c.DNS {
 		c.DNSOnlyRules = dnsOnlyRulesChanged(a.DNS, b.DNS)
+		c.DNSOnlyRulesAndServers = dnsOnlyRulesAndServersChanged(a.DNS, b.DNS)
+		var aServers, bServers []DNSServerOptions
+		if a.DNS != nil {
+			aServers = a.DNS.Servers
+		}
+		if b.DNS != nil {
+			bServers = b.DNS.Servers
+		}
+		c.DNSServersChange = DiffDNSServers(aServers, bServers)
 	}
 	if c.Inbounds {
 		c.InboundsChange = DiffInbounds(a.Inbounds, b.Inbounds)
@@ -178,6 +196,23 @@ func dnsOnlyRulesChanged(a, b *DNSOptions) bool {
 	return reflect.DeepEqual(aOpt, bOpt)
 }
 
+// dnsOnlyRulesAndServersChanged 在 dnsOnlyRulesChanged 基础上多抹掉 Servers —— 让
+// dns.servers 的 by-tag 增删改也走 hot-reload 路径（dns.TransportManager 有 Create/Remove
+// 接口，跟 outbound.Manager 同款）。Final / ReverseMapping / cache 配置等仍不抹平。
+// [nvpn-hotreload]
+func dnsOnlyRulesAndServersChanged(a, b *DNSOptions) bool {
+	var aOpt, bOpt DNSOptions
+	if a != nil {
+		aOpt = *a
+	}
+	if b != nil {
+		bOpt = *b
+	}
+	aOpt.Rules, bOpt.Rules = nil, nil
+	aOpt.Servers, bOpt.Servers = nil, nil
+	return reflect.DeepEqual(aOpt, bOpt)
+}
+
 // OnlyRouteChanged 返回是否仅 route 字段变了 — 其它字段都没改。
 // 保留作历史 API；新代码请用 CanHotReload。
 func (c OptionsChanges) OnlyRouteChanged() bool {
@@ -190,7 +225,7 @@ func (c OptionsChanges) OnlyRouteChanged() bool {
 // CanHotReload 判定是否可以走 ReloadRules + Resource hot-swap 路径：
 //   - 不可热加载字段（log / ntp / cert / services / experimental / schema）均未变
 //   - 若 route 变化必须 RouteOnlyRules=true（仅 rules/rule_set 变）
-//   - 若 dns 变化必须 DNSOnlyRules=true（仅 rules 变）
+//   - 若 dns 变化必须 DNSOnlyRulesAndServers=true（仅 rules 和/或 servers 变）
 //   - inbound / outbound / endpoint 变化必须是 by-tag add/remove/modify（不是顺序变）
 //   - 至少有一项实际变化
 //
@@ -202,18 +237,16 @@ func (c OptionsChanges) CanHotReload() bool {
 	if c.Route && !c.RouteOnlyRules {
 		return false
 	}
-	if c.DNS && !c.DNSOnlyRules {
+	if c.DNS && !c.DNSOnlyRulesAndServers {
 		return false
 	}
 	// inbound/outbound/endpoint：DeepEqual 失败但 by-tag diff 为空（仅顺序变）→
 	// 没有真实变化，不需要 hot-reload；如果还有别的变化（route/dns），让那边决定。
 	hasResourceChange := c.InboundsChange.NonEmpty() ||
 		c.OutboundsChange.NonEmpty() ||
-		c.EndpointsChange.NonEmpty()
-	// 若 inbound/outbound/endpoint 是「真的变了但 by-tag diff 空」（不可能：DeepEqual
-	// 失败 → at least 顺序或内容变了。顺序变 by-tag 是 empty，但 hot-reload 还是要
-	// "什么都不做"。所以 hasResourceChange 才是真有事干的标志）。
-	hasChange := (c.Route && c.RouteOnlyRules) || (c.DNS && c.DNSOnlyRules) || hasResourceChange
+		c.EndpointsChange.NonEmpty() ||
+		c.DNSServersChange.NonEmpty()
+	hasChange := (c.Route && c.RouteOnlyRules) || (c.DNS && c.DNSOnlyRulesAndServers) || hasResourceChange
 	return hasChange
 }
 

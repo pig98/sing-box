@@ -96,6 +96,12 @@ func (w *systemStackDevice) SetDevice(device *device.Device) {
 	w.endpoint.device = device
 }
 
+// SetFlowCache is a no-op on systemStackDevice — system+stack hybrid path
+// doesn't currently surface per-flow metadata. Phase 2 per-flow reserved is
+// gated to the pure gVisor stackDevice for now.
+func (w *systemStackDevice) SetFlowCache(c *PerFlowReservedCache) {
+}
+
 func (w *systemStackDevice) Write(bufs [][]byte, offset int) (count int, err error) {
 	if w.batchDevice != nil {
 		w.writeBufs = w.writeBufs[:0]

@@ -45,6 +45,21 @@ var _ adapter.Rule = (*DefaultRule)(nil)
 
 type DefaultRule struct {
 	abstractDefaultRule
+	// wgReservedMarkOut is the per-flow reserved triple the rule wants stamped
+	// on outgoing WG packets when this rule matches and the chosen outbound is
+	// a wireguard endpoint. wgReservedMarkOutSet distinguishes "not configured"
+	// from "configured to all-zeros" — both are legal: zero reserved means
+	// "no tag" but it must still be applied (overriding whatever upstream rule
+	// left in metadata).
+	wgReservedMarkOut    [3]uint8
+	wgReservedMarkOutSet bool
+}
+
+// WGReservedMarkOut exposes the configured per-flow reserved triple for the
+// route engine to apply to metadata.WireGuardReservedOutbound when this rule
+// matches. ok is false when wg_reserved_mark_out is unset on the rule.
+func (r *DefaultRule) WGReservedMarkOut() ([3]uint8, bool) {
+	return r.wgReservedMarkOut, r.wgReservedMarkOutSet
 }
 
 func (r *DefaultRule) matchStates(metadata *adapter.InboundContext) ruleMatchStateSet {
@@ -62,7 +77,7 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		return nil, E.Cause(err, "action")
 	}
 	rule := &DefaultRule{
-		abstractDefaultRule{
+		abstractDefaultRule: abstractDefaultRule{
 			invert: options.Invert,
 			action: action,
 		},
@@ -82,6 +97,14 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		}
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
+	}
+	if options.WGReservedMarkOut != "" {
+		mark, err := parseWGReservedMark(options.WGReservedMarkOut)
+		if err != nil {
+			return nil, E.Cause(err, "wg_reserved_mark_out")
+		}
+		rule.wgReservedMarkOut = mark
+		rule.wgReservedMarkOutSet = true
 	}
 	if options.IPVersion > 0 {
 		switch options.IPVersion {

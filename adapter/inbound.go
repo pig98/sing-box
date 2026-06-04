@@ -57,6 +57,13 @@ type InboundContext struct {
 	// [nvpn-reserved-routing]
 	WireGuardReserved [3]uint8
 
+	// WireGuardReservedOutbound is the per-flow reserved value that the route
+	// engine wants stamped onto outgoing WG packets when this metadata is dialed
+	// through a wireguard outbound. The wireguard outbound reads this field at
+	// DialContext time and registers it in the per-flow cache so the wg-go bind's
+	// SendWithReserved path can write it into each outgoing packet's header.
+	WireGuardReservedOutbound [3]uint8
+
 	// sniffer
 
 	Protocol     string

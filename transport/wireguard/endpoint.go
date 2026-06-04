@@ -43,6 +43,12 @@ type Endpoint struct {
 	allowedIPs     *device.AllowedIPs
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
+	// flowCache holds per-inner-flow reserved values for Phase 2 per-flow
+	// routing. Populated on the server side by stackDevice.WriteMeta as inner
+	// packets arrive; populated on the client side by DialContext when a route
+	// rule sets metadata.WireGuardReservedOutbound. Lifecycle owned by the
+	// Endpoint (close at endpoint Close).
+	flowCache *PerFlowReservedCache
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -126,6 +132,11 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if !isNatDevice {
 		natDevice = NewNATDevice(options.Context, options.Logger, tunDevice)
 	}
+	// Wire the per-flow cache so the TUN device can stash (server WriteMeta)
+	// and look up (client ReadMeta) reserved by 5-tuple. Constructed early so
+	// it's available before Start; closed in Endpoint.Close.
+	cache := NewPerFlowReservedCache(PerFlowReservedCacheOptions{})
+	tunDevice.SetFlowCache(cache)
 	return &Endpoint{
 		options:        options,
 		peers:          peers,
@@ -133,6 +144,7 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		allowedAddress: allowedAddresses,
 		tunDevice:      tunDevice,
 		natDevice:      natDevice,
+		flowCache:      cache,
 	}, nil
 }
 
@@ -244,7 +256,24 @@ func (e *Endpoint) Close() error {
 		e.device.Close()
 		e.device = nil
 	}
+	if e.flowCache != nil {
+		e.flowCache.Close()
+	}
 	return nil
+}
+
+// FlowCache exposes the per-flow reserved cache. Used by the wg outbound
+// (DialContext) to register reserved per inner-flow destination, and by
+// LookupReservedByInnerFlow to read on the server side.
+func (e *Endpoint) FlowCache() *PerFlowReservedCache {
+	return e.flowCache
+}
+
+// TunDevice exposes the underlying TUN wrapper so the wg outbound can
+// stamp per-flow reserved on outgoing inner packets via the cache the same
+// device uses for ReadMeta.
+func (e *Endpoint) TunDevice() Device {
+	return e.tunDevice
 }
 
 func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
@@ -287,6 +316,21 @@ func (e *Endpoint) LookupReservedByInnerIP(address netip.Addr) ([3]uint8, bool) 
 	default:
 		return [3]uint8{}, false
 	}
+}
+
+// LookupReservedByInnerFlow is the Phase 2 per-flow counterpart of
+// LookupReservedByInnerIP. It checks the per-flow cache first (race-free,
+// 5-tuple keyed) and falls back to the peer-endpoint capture path
+// (LookupReservedByInnerIP) so callers get the right answer regardless of
+// whether the inbound device is a MetaAwareDevice. Returns (zero, false)
+// when neither path matches.
+func (e *Endpoint) LookupReservedByInnerFlow(tup FlowTuple) ([3]uint8, bool) {
+	if e.flowCache != nil {
+		if reserved, ok := e.flowCache.Get(tup); ok {
+			return reserved, true
+		}
+	}
+	return e.LookupReservedByInnerIP(tup.SrcAddr)
 }
 
 func (e *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {

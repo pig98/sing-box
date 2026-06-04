@@ -20,6 +20,11 @@ type Device interface {
 	SetDevice(device *device.Device)
 	Inet4Address() netip.Addr
 	Inet6Address() netip.Addr
+	// SetFlowCache wires the Endpoint's per-flow reserved cache so the device
+	// can stash (server WriteMeta) or look up (client ReadMeta) reserved keyed
+	// by inner-packet 5-tuple. Implementations that don't support per-flow
+	// reserved can leave this a no-op.
+	SetFlowCache(c *PerFlowReservedCache)
 }
 
 type DeviceOptions struct {

@@ -448,6 +448,17 @@ match:
 		if !currentRule.Match(metadata) {
 			continue
 		}
+		// [phase2] When the matched rule carries wg_reserved_mark_out, stamp
+		// the per-flow reserved triple onto metadata so the wireguard outbound
+		// can pick it up at DialContext time. The type assertion is the
+		// minimum-impact way to add this without bloating adapter.Rule.
+		if wgRule, ok := currentRule.(interface {
+			WGReservedMarkOut() ([3]uint8, bool)
+		}); ok {
+			if reserved, set := wgRule.WGReservedMarkOut(); set {
+				metadata.WireGuardReservedOutbound = reserved
+			}
+		}
 		if !preMatch {
 			ruleDescription := currentRule.String()
 			if ruleDescription != "" {

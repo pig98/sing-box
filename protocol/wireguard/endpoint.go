@@ -174,9 +174,18 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
 	metadata.Source = source
-	// [nvpn-reserved-routing] 从 transport endpoint 查 source inner IP 对应 peer 的
-	// 最新接收 reserved 3 字节，写入 metadata 供 route engine 的 wg_reserved_mark 匹配
-	if reserved, ok := w.endpoint.LookupReservedByInnerIP(source.Addr); ok {
+	// Phase 2: prefer per-flow cache (race-free, 5-tuple keyed) over the
+	// peer-level fallback (LookupReservedByInnerIP) which loses to per-packet
+	// reserved variation. Build the 5-tuple from the inner TCP SYN's source +
+	// destination as observed by the gVisor stack handler.
+	tup := wireguard.FlowTuple{
+		SrcAddr:  source.Addr,
+		DstAddr:  destination.Addr,
+		SrcPort:  source.Port,
+		DstPort:  destination.Port,
+		Protocol: 6, // TCP (NewConnectionEx is the TCP forwarder entry point)
+	}
+	if reserved, ok := w.endpoint.LookupReservedByInnerFlow(tup); ok {
 		metadata.WireGuardReserved = reserved
 	}
 	for _, localPrefix := range w.localAddresses {
@@ -202,8 +211,15 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	metadata.InboundType = w.Type()
 	metadata.Source = source
 	metadata.Destination = destination
-	// [nvpn-reserved-routing] 同 NewConnectionEx
-	if reserved, ok := w.endpoint.LookupReservedByInnerIP(source.Addr); ok {
+	// Phase 2: prefer per-flow cache (race-free). UDP NAT'd; protocol 17.
+	tup := wireguard.FlowTuple{
+		SrcAddr:  source.Addr,
+		DstAddr:  destination.Addr,
+		SrcPort:  source.Port,
+		DstPort:  destination.Port,
+		Protocol: 17, // UDP
+	}
+	if reserved, ok := w.endpoint.LookupReservedByInnerFlow(tup); ok {
 		metadata.WireGuardReserved = reserved
 	}
 	for _, localPrefix := range w.localAddresses {
@@ -231,6 +247,38 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	}
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
+	}
+	// Phase 2: if the route engine set a per-flow reserved on the metadata,
+	// register it in the wg endpoint's flow cache keyed by this dial's
+	// destination 5-tuple. The TUN device's ReadMeta then looks it up by
+	// inner packet 5-tuple at send time and the WG outbound stamps it on
+	// every WG packet for this flow.
+	if md := adapter.ContextFrom(ctx); md != nil && md.WireGuardReservedOutbound != ([3]uint8{}) {
+		if fc := w.endpoint.FlowCache(); fc != nil {
+			proto := uint8(6) // TCP
+			if network == N.NetworkUDP {
+				proto = 17
+			}
+			// Source addr/port not yet known at dial time (gVisor picks them
+			// when the conn is created); register with the wg endpoint's
+			// inner address as src. The cache lookup on outgoing packets
+			// matches by inner src addr too.
+			var srcAddr netip.Addr
+			if destination.IsIPv6() {
+				srcAddr = w.endpoint.TunDevice().Inet6Address()
+			} else {
+				srcAddr = w.endpoint.TunDevice().Inet4Address()
+			}
+			tup := wireguard.FlowTuple{
+				SrcAddr:  srcAddr,
+				DstAddr:  destination.Addr,
+				DstPort:  destination.Port,
+				Protocol: proto,
+				// SrcPort 0 — partial match at lookup time covers all source
+				// ports from this client to this destination.
+			}
+			fc.Set(tup, md.WireGuardReservedOutbound)
+		}
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})

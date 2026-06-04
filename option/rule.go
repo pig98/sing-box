@@ -111,6 +111,12 @@ type RawDefaultRule struct {
 	// 或显式字节序 "0x01,0x02,0x03"。多个值列表 = "或" 关系。
 	// [nvpn-reserved-routing]
 	WGReservedMark           badoption.Listable[string]                                                  `json:"wg_reserved_mark,omitempty"`
+	// WGReservedMarkOut 是出向 action：当本规则匹配且 outbound 落到一个 wireguard
+	// outbound 时，路由引擎把这个 mark 写到 metadata.WireGuardReservedOutbound，让
+	// wireguard outbound 用 per-flow cache 让出去的 WG packet 头里带上对应 reserved
+	// 3 字节。语法跟 WGReservedMark 一样（decimal / 0x... / byte-list）。单值，因为
+	// 出向是 action 而非 match。
+	WGReservedMarkOut        string                                                                      `json:"wg_reserved_mark_out,omitempty"`
 	Invert                   bool                                                                        `json:"invert,omitempty"`
 
 	// Deprecated: renamed to rule_set_ip_cidr_match_source

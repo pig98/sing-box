@@ -47,6 +47,12 @@ type stackDevice struct {
 	dispatcher     stack.NetworkDispatcher
 	inet4Address   netip.Addr
 	inet6Address   netip.Addr
+	// flowCache is non-nil when the owning Endpoint has wired its per-flow
+	// reserved cache through. Used by ReadMeta (client-side outbound) to
+	// look up per-flow reserved by inner-packet 5-tuple, and by WriteMeta
+	// (server-side inbound) to stash per-packet reserved keyed by 5-tuple
+	// so the upper-layer NewConnectionEx path can recover it race-free.
+	flowCache *PerFlowReservedCache
 }
 
 func newStackDevice(options DeviceOptions) (*stackDevice, error) {
@@ -233,6 +239,73 @@ func (w *stackDevice) Write(bufs [][]byte, offset int) (count int, err error) {
 		count++
 	}
 	return
+}
+
+// SetFlowCache wires the per-flow reserved cache so ReadMeta / WriteMeta can
+// look up / populate per-inner-flow reserved values. Called once by the
+// owning Endpoint after construction.
+func (w *stackDevice) SetFlowCache(c *PerFlowReservedCache) {
+	w.flowCache = c
+}
+
+// ReadMeta is the MetaAwareDevice counterpart of Read. On the client side
+// the outbound side of the stack writes inner packets that came in from
+// sing-box's upper layers; we parse the packet's 5-tuple and look up the
+// per-flow reserved that the route engine registered at DialContext time.
+// meta[0].Reserved is filled when the lookup hits; on miss it stays zero
+// and downstream wireguard-go falls back to the per-peer map (Phase 1).
+//
+// Key normalisation: DialContext can't know the source port (gVisor picks
+// it at conn create), so cache entries are registered with SrcPort=0.
+// Lookup zeroes SrcPort too so the entry hits regardless of which source
+// port gVisor picked.
+func (w *stackDevice) ReadMeta(bufs [][]byte, sizes []int, meta []wgTun.PacketMeta, offset int) (count int, err error) {
+	count, err = w.Read(bufs, sizes, offset)
+	if err != nil || count == 0 {
+		return
+	}
+	if w.flowCache == nil {
+		return
+	}
+	for i := 0; i < count; i++ {
+		if sizes[i] == 0 {
+			continue
+		}
+		tup, ok := ParseFlowTuple(bufs[i][offset : offset+sizes[i]])
+		if !ok {
+			continue
+		}
+		tup.SrcPort = 0 // match the SrcPort=0 key used by DialContext
+		if reserved, hit := w.flowCache.Get(tup); hit {
+			meta[i].Reserved = reserved
+		}
+	}
+	return
+}
+
+// WriteMeta is the MetaAwareDevice counterpart of Write. On the server side
+// each decrypted inner packet arrives with the WG header reserved bytes
+// captured by the bind; we parse the inner 5-tuple and stash the reserved
+// in the per-flow cache so a later NewConnectionEx call (when the inner TCP
+// SYN materialises) can look it up race-free.
+func (w *stackDevice) WriteMeta(bufs [][]byte, meta []wgTun.PacketMeta, offset int) (count int, err error) {
+	if w.flowCache != nil {
+		for i, b := range bufs {
+			if i >= len(meta) {
+				break
+			}
+			pkt := b[offset:]
+			if len(pkt) == 0 {
+				continue
+			}
+			tup, ok := ParseFlowTuple(pkt)
+			if !ok {
+				continue
+			}
+			w.flowCache.Set(tup, meta[i].Reserved)
+		}
+	}
+	return w.Write(bufs, offset)
 }
 
 func (w *stackDevice) Flush() error {

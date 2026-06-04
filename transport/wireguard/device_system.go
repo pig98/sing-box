@@ -80,6 +80,13 @@ func (w *systemDevice) Inet6Address() netip.Addr {
 func (w *systemDevice) SetDevice(device *device.Device) {
 }
 
+// SetFlowCache is a no-op on systemDevice — the system TUN path doesn't use
+// the gVisor stack so per-flow metadata is not surfaced through this device.
+// Per-flow reserved routing is only supported in the gVisor stackDevice path
+// for now.
+func (w *systemDevice) SetFlowCache(c *PerFlowReservedCache) {
+}
+
 func (w *systemDevice) Start() error {
 	networkManager := service.FromContext[adapter.NetworkManager](w.options.Context)
 	tunOptions := tun.Options{

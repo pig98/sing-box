@@ -106,6 +106,11 @@ type RawDefaultRule struct {
 	PreferredBy              badoption.Listable[string]                                                  `json:"preferred_by,omitempty"`
 	RuleSet                  badoption.Listable[string]                                                  `json:"rule_set,omitempty"`
 	RuleSetIPCIDRMatchSource bool                                                                        `json:"rule_set_ip_cidr_match_source,omitempty"`
+	// WGReservedMark 是 inbound 为 wireguard endpoint 的连接的 reserved 3 字节匹配字段。
+	// 每个 mark 表示成 24-bit 数字，支持十进制 "1"，十六进制 "0x01" / "0x000001"，
+	// 或显式字节序 "0x01,0x02,0x03"。多个值列表 = "或" 关系。
+	// [nvpn-reserved-routing]
+	WGReservedMark           badoption.Listable[string]                                                  `json:"wg_reserved_mark,omitempty"`
 	Invert                   bool                                                                        `json:"invert,omitempty"`
 
 	// Deprecated: renamed to rule_set_ip_cidr_match_source

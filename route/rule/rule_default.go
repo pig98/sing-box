@@ -74,6 +74,15 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
+	if len(options.WGReservedMark) > 0 {
+		// [nvpn-reserved-routing] route rule 按 WG 包头 reserved 3 字节匹配
+		item, err := NewWGReservedMarkItem(options.WGReservedMark)
+		if err != nil {
+			return nil, E.Cause(err, "wg_reserved_mark")
+		}
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
 	if options.IPVersion > 0 {
 		switch options.IPVersion {
 		case 4, 6:

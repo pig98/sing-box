@@ -1,0 +1,403 @@
+#!/bin/bash
+# reserved-routing 端到端 docker test
+#
+# 拓扑（在单个 --privileged container 里靠 netns + veth 隔离）：
+#   main netns:
+#     - sing-box server (WG listen 0.0.0.0:51999, 3 peers)
+#     - caddy listening 0.0.0.0:8080
+#     - veth1-host=10.20.1.1/30, veth2-host=10.20.2.1/30, veth3-host=10.20.3.1/30
+#     - 198.18.0.1/32 在 lo（供 server 端 direct outbound 拨）
+#   c netns:
+#     - sing-box client (3 个 wg endpoint，各自不同 reserved)
+#     - veth1=10.20.1.2/30, veth2=10.20.2.2/30, veth3=10.20.3.2/30
+#     - 3 个 wg endpoint peer.address=10.20.{1,2,3}.1:51999（彼此走不同 veth）
+#
+# 为啥要 netns + 3 个 veth：
+#   - server bind 0.0.0.0:51999 时，OS reply 用 IP_PKTINFO ipi_spec_dst 把 src
+#     设回原始 dst（10.20.1.1 / 10.20.2.1 / 10.20.3.1）。但当 3 个 dst 都在
+#     同一 dummy/lo 接口上的 /24 时，kernel 会把 reply src 塌成接口的 primary IP
+#     → client 端 WG peer SetEndpointFromPacket 从 10.20.2.1 漫游到 10.20.1.1，
+#     reservedForEndpoint[10.20.2.1:p] 这一 key 就 miss 了。
+#   - 3 个 veth /30，每条独立 link，reply src 由该 veth 自身 IP 决定，不会塌。
+#
+# 验证：
+#   - server 日志含 "outbound/direct[to-exit1]: outbound connection to 198.18.0.1"（对应 reserved=1）
+#   - 同理 reserved=2 走 to-exit2、reserved=3 走 to-exit3
+#   - 默认 reserved=0 流量（不走 reserved 路由）应该走 to-default
+
+set -u
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+YELLOW='\033[0;33m'
+NC='\033[0m'
+
+pass() { echo -e "${GREEN}✓${NC} $*"; }
+fail() { echo -e "${RED}✗${NC} $*"; FAILED=1; }
+info() { echo -e "${YELLOW}→${NC} $*"; }
+
+FAILED=0
+SERVER_LOG=/tmp/server.log
+CLIENT_LOG=/tmp/client.log
+
+# ── 主 netns 网络配置 ────────────────────────────────────────────────────────
+# /etc/hosts：a.test/b.test/c.test 解到 198.18.0.1（TEST-NET，非 loopback）
+# 用非 loopback 是为了避开 gVisor netstack 在 server 端 WG endpoint 把 inner dst=127.x
+# 当 martian packet 直接丢的坑
+echo "198.18.0.1 a.test b.test c.test" >> /etc/hosts
+
+# 把 198.18.0.1 挂到 lo 让 OS 能路由（server 端 direct outbound 拨这个 IP 走 lo
+# 到 caddy 监听的 0.0.0.0:8080）
+ip addr add 198.18.0.1/32 dev lo 2>/dev/null || true
+
+# ── 建立 c netns + 3 个 veth pair ────────────────────────────────────────────
+ip netns add c 2>/dev/null || true
+
+# veth1: main 侧 10.20.1.1/30，c 侧 10.20.1.2/30
+ip link add veth1-host type veth peer name veth1 netns c
+ip addr add 10.20.1.1/30 dev veth1-host
+ip link set veth1-host up
+ip netns exec c ip addr add 10.20.1.2/30 dev veth1
+ip netns exec c ip link set veth1 up
+
+# veth2
+ip link add veth2-host type veth peer name veth2 netns c
+ip addr add 10.20.2.1/30 dev veth2-host
+ip link set veth2-host up
+ip netns exec c ip addr add 10.20.2.2/30 dev veth2
+ip netns exec c ip link set veth2 up
+
+# veth3
+ip link add veth3-host type veth peer name veth3 netns c
+ip addr add 10.20.3.1/30 dev veth3-host
+ip link set veth3-host up
+ip netns exec c ip addr add 10.20.3.2/30 dev veth3
+ip netns exec c ip link set veth3 up
+
+# c netns: lo up（mixed inbound listen 127.0.0.1:7890 需要）
+ip netns exec c ip link set lo up
+
+# 验证连通性
+info "veth 连通性预检"
+ip netns exec c ping -c 1 -W 1 10.20.1.1 > /dev/null && pass "c → 10.20.1.1 通" || fail "c → 10.20.1.1 不通"
+ip netns exec c ping -c 1 -W 1 10.20.2.1 > /dev/null && pass "c → 10.20.2.1 通" || fail "c → 10.20.2.1 不通"
+ip netns exec c ping -c 1 -W 1 10.20.3.1 > /dev/null && pass "c → 10.20.3.1 通" || fail "c → 10.20.3.1 不通"
+
+# ── upstream HTTP server（caddy 在 :8080，返回简单回显） ───────────────────────
+info "启动 caddy upstream :8080 (主 netns)"
+caddy run --config /etc/Caddyfile --adapter caddyfile > /tmp/caddy.log 2>&1 &
+CADDY_PID=$!
+sleep 0.5
+
+# ── 服务端 sing-box（主 netns） ──────────────────────────────────────────────
+info "启动 sing-box server (主 netns, WG listen :51999)"
+sing-box-nvpn run -c /etc/sb/server.json > $SERVER_LOG 2>&1 &
+SERVER_PID=$!
+sleep 1.5
+
+if ! kill -0 $SERVER_PID 2>/dev/null; then
+    fail "server sing-box 启动失败"
+    cat $SERVER_LOG
+    exit 1
+fi
+info "server PID=$SERVER_PID"
+
+# ── 客户端 sing-box（c netns，3 个 wg endpoint） ─────────────────────────────
+info "启动 sing-box client (c netns)"
+ip netns exec c sing-box-nvpn run -c /etc/sb/client.json > $CLIENT_LOG 2>&1 &
+CLIENT_PID=$!
+sleep 2.0  # 等握手
+
+if ! kill -0 $CLIENT_PID 2>/dev/null; then
+    fail "client sing-box 启动失败"
+    cat $CLIENT_LOG
+    exit 1
+fi
+info "client PID=$CLIENT_PID"
+
+# 所有 curl 都在 c netns 内执行（mixed proxy 127.0.0.1:7890 是 client 监听的）
+CURL_PFX="ip netns exec c curl"
+
+# ── T_RR_1: reserved=1 → to-exit1 ───────────────────────────────────────────
+info "[T_RR_1] curl a.test → 应走 reserved=1 → server 端 outbound to-exit1"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_1a curl 通 (HTTP $RESULT)"
+else
+    fail "T_RR_1a curl 失败 (HTTP $RESULT)"
+fi
+
+sleep 0.5
+if grep -q "outbound/direct\[to-exit1\]: outbound connection to 198.18.0.1" $SERVER_LOG; then
+    pass "T_RR_1b server 日志验证：reserved=1 → to-exit1"
+else
+    fail "T_RR_1b server 日志未见 to-exit1 outbound"
+    echo "=== server log（末 15 行） ==="
+    tail -15 $SERVER_LOG
+fi
+
+# ── T_RR_2: reserved=2 → to-exit2 ───────────────────────────────────────────
+info "[T_RR_2] curl b.test → 应走 reserved=2 → server 端 outbound to-exit2"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://b.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_2a curl 通"
+else
+    fail "T_RR_2a curl 失败 (HTTP $RESULT)"
+fi
+
+sleep 0.5
+if grep -q "outbound/direct\[to-exit2\]: outbound connection to 198.18.0.1" $SERVER_LOG; then
+    pass "T_RR_2b server 日志验证：reserved=2 → to-exit2"
+else
+    fail "T_RR_2b server 日志未见 to-exit2 outbound"
+    tail -15 $SERVER_LOG
+fi
+
+# ── T_RR_3: reserved=3 → to-exit3 ───────────────────────────────────────────
+info "[T_RR_3] curl c.test → 应走 reserved=3 → server 端 outbound to-exit3"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://c.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_3a curl 通"
+else
+    fail "T_RR_3a curl 失败 (HTTP $RESULT)"
+fi
+
+sleep 0.5
+if grep -q "outbound/direct\[to-exit3\]: outbound connection to 198.18.0.1" $SERVER_LOG; then
+    pass "T_RR_3b server 日志验证：reserved=3 → to-exit3"
+else
+    fail "T_RR_3b server 日志未见 to-exit3 outbound"
+    tail -15 $SERVER_LOG
+fi
+
+# ── T_RR_4: 隔离性 —— 3 个 outbound 计数应该都各自命中一次 ──────────────────
+EXIT1_HITS=$(grep -c "outbound/direct\[to-exit1\]" $SERVER_LOG)
+EXIT2_HITS=$(grep -c "outbound/direct\[to-exit2\]" $SERVER_LOG)
+EXIT3_HITS=$(grep -c "outbound/direct\[to-exit3\]" $SERVER_LOG)
+DEFAULT_HITS=$(grep -c "outbound/direct\[to-default\]" $SERVER_LOG)
+info "outbound 命中统计：to-exit1=$EXIT1_HITS  to-exit2=$EXIT2_HITS  to-exit3=$EXIT3_HITS  to-default=$DEFAULT_HITS"
+if [ "$EXIT1_HITS" -ge 1 ] && [ "$EXIT2_HITS" -ge 1 ] && [ "$EXIT3_HITS" -ge 1 ]; then
+    pass "T_RR_4 三个 reserved 各自命中对应 outbound"
+else
+    fail "T_RR_4 命中分布异常"
+fi
+if [ "$DEFAULT_HITS" = "0" ]; then
+    pass "T_RR_4b 没有流量错走 to-default（route rule 隔离干净）"
+else
+    fail "T_RR_4b 有 $DEFAULT_HITS 条流量错落到 to-default（reserved 路由没命中）"
+fi
+
+# ── T_RR_5/6/7: hot-reload reserved 路径回归 ─────────────────────────────────
+# 验证 client 端 SIGHUP 后 UpdatePeers 把新 reserved 写进了 bind.reservedForEndpoint，
+# 接着 server 端按新值路由。覆盖的是 [nvpn-hotreload] B14j 的 reserved 分支 +
+# wg-go fork 的 StdNetBind reservedForEndpoint 并发安全。
+#
+# 拓扑变化：把 client.json 换成 client-swapped.json —— peer1↔peer2 的 reserved 值互换
+# （wg-exit1 现在带 reserved=2、wg-exit2 带 reserved=1，wg-exit3 不变）。
+# 期望：
+#   curl a.test（域名仍走 wg-exit1） → 包带 reserved=2 → server 路由到 to-exit2
+#   curl b.test（域名仍走 wg-exit2） → 包带 reserved=1 → server 路由到 to-exit1
+info ""
+info "[T_RR_5] 准备 hot-reload：cp swapped 配置 + SIGHUP client (PID=$CLIENT_PID)"
+# 先备份原始 client.json，给 T_RR_10 stress 阶段轮流 cp 用
+cp /etc/sb/client.json /etc/sb/client-original.json
+cp /etc/sb/client-swapped.json /etc/sb/client.json
+kill -HUP $CLIENT_PID
+sleep 1.5   # 等 hot-reload 完成 + 下一轮 keepalive 让 server 学到新 reserved
+
+# client PID 必须不变 —— SIGHUP 是热加载，不能是 stop-restart
+if kill -0 $CLIENT_PID 2>/dev/null; then
+    pass "T_RR_5a client PID=$CLIENT_PID 健在（SIGHUP 没整 crash 或重启）"
+else
+    fail "T_RR_5a client 进程消失了 —— hot-reload 路径炸了"
+    exit 1
+fi
+
+# 取一次"reload 后基线"快照，后面每一步都跟它 diff，避免计数被前一步污染。
+snap_counts() {
+    e1=$(grep -c "outbound/direct\[to-exit1\]" $SERVER_LOG)
+    e2=$(grep -c "outbound/direct\[to-exit2\]" $SERVER_LOG)
+    e3=$(grep -c "outbound/direct\[to-exit3\]" $SERVER_LOG)
+}
+
+# ── T_RR_6: swap 后 curl a.test 应走 reserved=2 → to-exit2 ─────────────────
+snap_counts; BASE_E1=$e1; BASE_E2=$e2; BASE_E3=$e3
+info "[T_RR_6] curl a.test → swap 后 reserved=2 → server 端 outbound to-exit2 (基线 e1=$BASE_E1 e2=$BASE_E2 e3=$BASE_E3)"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_6a curl a.test 通"
+else
+    fail "T_RR_6a curl a.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_counts
+DE1=$((e1 - BASE_E1)); DE2=$((e2 - BASE_E2)); DE3=$((e3 - BASE_E3))
+if [ "$DE2" -ge 1 ] && [ "$DE1" = "0" ] && [ "$DE3" = "0" ]; then
+    pass "T_RR_6b a.test → to-exit2（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3）"
+else
+    fail "T_RR_6b a.test 路由错（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3，期望 Δe2=1, Δe1=Δe3=0）"
+    tail -10 $SERVER_LOG
+fi
+
+# ── T_RR_7: swap 后 curl b.test 应走 reserved=1 → to-exit1 ─────────────────
+snap_counts; BASE_E1=$e1; BASE_E2=$e2; BASE_E3=$e3
+info "[T_RR_7] curl b.test → swap 后 reserved=1 → server 端 outbound to-exit1 (基线 e1=$BASE_E1 e2=$BASE_E2 e3=$BASE_E3)"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://b.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_7a curl b.test 通"
+else
+    fail "T_RR_7a curl b.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_counts
+DE1=$((e1 - BASE_E1)); DE2=$((e2 - BASE_E2)); DE3=$((e3 - BASE_E3))
+if [ "$DE1" -ge 1 ] && [ "$DE2" = "0" ] && [ "$DE3" = "0" ]; then
+    pass "T_RR_7b b.test → to-exit1（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3）"
+else
+    fail "T_RR_7b b.test 路由错（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3，期望 Δe1=1, Δe2=Δe3=0）"
+    tail -10 $SERVER_LOG
+fi
+
+# ── T_RR_8: c.test 没动 —— 应该仍走 reserved=3 → to-exit3 (no-touch 回归) ───
+snap_counts; BASE_E1=$e1; BASE_E2=$e2; BASE_E3=$e3
+info "[T_RR_8] curl c.test → swap 没改 wg-exit3 → 仍 reserved=3 → to-exit3 (基线 e1=$BASE_E1 e2=$BASE_E2 e3=$BASE_E3)"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://c.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_8a curl c.test 通"
+else
+    fail "T_RR_8a curl c.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_counts
+DE1=$((e1 - BASE_E1)); DE2=$((e2 - BASE_E2)); DE3=$((e3 - BASE_E3))
+if [ "$DE3" -ge 1 ] && [ "$DE1" = "0" ] && [ "$DE2" = "0" ]; then
+    pass "T_RR_8b c.test → to-exit3（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3，未改 peer 不被波及）"
+else
+    fail "T_RR_8b c.test 路由错（增量 Δe1=$DE1 Δe2=$DE2 Δe3=$DE3）"
+    tail -10 $SERVER_LOG
+fi
+
+# ── T_RR_9: hot-reload 没把任何流量错落到 to-default ─────────────────────────
+DEFAULT_HITS_AFTER=$(grep -c "outbound/direct\[to-default\]" $SERVER_LOG)
+if [ "$DEFAULT_HITS_AFTER" = "0" ]; then
+    pass "T_RR_9 reload 后 to-default 仍 0 —— reserved 在 reload 窗口期没漏过"
+else
+    fail "T_RR_9 reload 期间有 $DEFAULT_HITS_AFTER 条漏到 to-default"
+fi
+
+# ── T_RR_10: SIGHUP stress —— 持续 reload + 并发流量，验证不崩 + 路由稳定 ────
+# 跑 STRESS_SECS 秒，rotator 每 100ms 在两份 config 之间 cp + SIGHUP，
+# WORKERS 个 curl loop 不停打三个域名。期望：
+#   - client PID 始终不变
+#   - 所有 curl 都 200（允许 < 5% 抖动，握手期 / reload 窗口可能短暂失败）
+#   - 跑完后 to-default 仍 = 0（reserved 路由没漏）
+STRESS_SECS=8
+STRESS_WORKERS=4
+info ""
+info "[T_RR_10] SIGHUP stress: ${STRESS_SECS}s × ${STRESS_WORKERS} curl workers + rotator(100ms)"
+
+# 基线快照
+DEFAULT_BEFORE_STRESS=$(grep -c "outbound/direct\[to-default\]" $SERVER_LOG)
+
+# rotator：交替 cp original ↔ swapped + SIGHUP
+(
+    end=$(( $(date +%s) + STRESS_SECS ))
+    parity=0
+    while [ "$(date +%s)" -lt "$end" ]; do
+        if [ "$parity" = "0" ]; then
+            cp /etc/sb/client-original.json /etc/sb/client.json
+        else
+            cp /etc/sb/client-swapped.json /etc/sb/client.json
+        fi
+        kill -HUP $CLIENT_PID 2>/dev/null || true
+        parity=$((1 - parity))
+        sleep 0.1
+    done
+) &
+ROTATOR_PID=$!
+
+# curl workers：每个 worker 轮询打 a/b/c，记录成功/失败
+ok_file=/tmp/_stress_ok
+fail_file=/tmp/_stress_fail
+: > $ok_file; : > $fail_file
+
+WORKER_PIDS=""
+for w in $(seq 1 $STRESS_WORKERS); do
+    (
+        end=$(( $(date +%s) + STRESS_SECS ))
+        while [ "$(date +%s)" -lt "$end" ]; do
+            for host in a.test b.test c.test; do
+                code=$($CURL_PFX -s --max-time 3 -o /dev/null -w "%{http_code}" \
+                    -x 127.0.0.1:7890 http://${host}:8080/hello 2>/dev/null || echo 000)
+                if [ "$code" = "200" ]; then
+                    echo 1 >> $ok_file
+                else
+                    echo 1 >> $fail_file
+                fi
+            done
+        done
+    ) &
+    WORKER_PIDS="$WORKER_PIDS $!"
+done
+
+# 只等 rotator + stress workers，别等其他后台（server / client / caddy）
+wait $ROTATOR_PID
+for pid in $WORKER_PIDS; do wait $pid; done
+
+OK_CNT=$(wc -l < $ok_file)
+FAIL_CNT=$(wc -l < $fail_file)
+TOTAL=$((OK_CNT + FAIL_CNT))
+info "stress 结果：total=$TOTAL ok=$OK_CNT fail=$FAIL_CNT"
+
+# T_RR_10a: client 仍活着
+if kill -0 $CLIENT_PID 2>/dev/null; then
+    pass "T_RR_10a client PID=$CLIENT_PID 跑完 ${STRESS_SECS}s reload 风暴还活着"
+else
+    fail "T_RR_10a client 在 stress 中挂了"
+fi
+
+# T_RR_10b: ≥90% 成功率（reload 窗口内可能 transient miss，留些容忍）
+if [ "$TOTAL" -gt 0 ]; then
+    SUCCESS_PCT=$(( OK_CNT * 100 / TOTAL ))
+else
+    SUCCESS_PCT=0
+fi
+if [ "$SUCCESS_PCT" -ge 90 ]; then
+    pass "T_RR_10b stress 成功率 ${SUCCESS_PCT}% (${OK_CNT}/${TOTAL})"
+else
+    fail "T_RR_10b stress 成功率仅 ${SUCCESS_PCT}% (${OK_CNT}/${TOTAL})，期望 ≥90%"
+fi
+
+# T_RR_10c: stress 期间不能有流量漏到 to-default
+DEFAULT_AFTER_STRESS=$(grep -c "outbound/direct\[to-default\]" $SERVER_LOG)
+DEFAULT_DELTA=$((DEFAULT_AFTER_STRESS - DEFAULT_BEFORE_STRESS))
+if [ "$DEFAULT_DELTA" = "0" ]; then
+    pass "T_RR_10c stress 期间 to-default Δ=0，reserved 在 reload race 窗口里没漏"
+else
+    fail "T_RR_10c stress 期间漏 $DEFAULT_DELTA 条到 to-default（reload race）"
+fi
+
+# ── 清理 ──────────────────────────────────────────────────────────────────────
+info "清理..."
+kill $CLIENT_PID $SERVER_PID $CADDY_PID 2>/dev/null
+wait 2>/dev/null
+ip netns del c 2>/dev/null || true
+
+echo ""
+if [ "$FAILED" = "0" ]; then
+    echo -e "${GREEN}========================================${NC}"
+    echo -e "${GREEN}  reserved-routing 所有测试通过${NC}"
+    echo -e "${GREEN}========================================${NC}"
+    exit 0
+else
+    echo -e "${RED}========================================${NC}"
+    echo -e "${RED}  有失败用例 — 看上面 ✗ 行${NC}"
+    echo -e "${RED}========================================${NC}"
+    exit 1
+fi

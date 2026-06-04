@@ -50,6 +50,13 @@ type InboundContext struct {
 	User        string
 	Outbound    string
 
+	// WireGuardReserved holds the 3 reserved bytes captured from the WG packet
+	// header at the time this inbound connection was accepted. Only set when the
+	// inbound is a wireguard endpoint and the connection arrived via a peer whose
+	// most-recent authenticated packet carried non-zero reserved bytes.
+	// [nvpn-reserved-routing]
+	WireGuardReserved [3]uint8
+
 	// sniffer
 
 	Protocol     string

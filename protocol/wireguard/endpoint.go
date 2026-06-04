@@ -174,6 +174,11 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
 	metadata.Source = source
+	// [nvpn-reserved-routing] 从 transport endpoint 查 source inner IP 对应 peer 的
+	// 最新接收 reserved 3 字节，写入 metadata 供 route engine 的 wg_reserved_mark 匹配
+	if reserved, ok := w.endpoint.LookupReservedByInnerIP(source.Addr); ok {
+		metadata.WireGuardReserved = reserved
+	}
 	for _, localPrefix := range w.localAddresses {
 		if localPrefix.Contains(destination.Addr) {
 			metadata.OriginDestination = destination
@@ -197,6 +202,10 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	metadata.InboundType = w.Type()
 	metadata.Source = source
 	metadata.Destination = destination
+	// [nvpn-reserved-routing] 同 NewConnectionEx
+	if reserved, ok := w.endpoint.LookupReservedByInnerIP(source.Addr); ok {
+		metadata.WireGuardReserved = reserved
+	}
 	for _, localPrefix := range w.localAddresses {
 		if localPrefix.Contains(destination.Addr) {
 			metadata.OriginDestination = destination

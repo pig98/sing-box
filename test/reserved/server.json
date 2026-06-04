@@ -1,0 +1,41 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-server",
+      "system": false,
+      "listen_port": 51999,
+      "private_key": "8N9ZWChRq+ep5M+1CQsDESdLzgriMkL0YNqScIBvZ1o=",
+      "address": ["10.10.0.254/16"],
+      "peers": [
+        {
+          "public_key": "sOIF+k/4B1SinEWhDNxPN80ydB65j+DHM9ZeblXtKWQ=",
+          "allowed_ips": ["10.10.0.1/32"]
+        },
+        {
+          "public_key": "qLgv46Ym470ifbkGzbEhDR4FsvRm7slfjV9rzeFl7xU=",
+          "allowed_ips": ["10.10.0.2/32"]
+        },
+        {
+          "public_key": "07wW0SFvmYODK5vjOtIkpGs0J+61NHrqrNrKCXS3pVE=",
+          "allowed_ips": ["10.10.0.3/32"]
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "to-exit1" },
+    { "type": "direct", "tag": "to-exit2" },
+    { "type": "direct", "tag": "to-exit3" },
+    { "type": "direct", "tag": "to-default" }
+  ],
+  "route": {
+    "final": "to-default",
+    "rules": [
+      { "wg_reserved_mark": ["0x000001"], "outbound": "to-exit1" },
+      { "wg_reserved_mark": ["0x000002"], "outbound": "to-exit2" },
+      { "wg_reserved_mark": ["0x000003"], "outbound": "to-exit3" }
+    ]
+  }
+}

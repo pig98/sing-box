@@ -135,11 +135,22 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
 		return
 	}
 	sizes[0] = n
+	// [nvpn-reserved-routing] capture reserved 3 bytes BEFORE clearing — wireguard-go
+	// reads the first 4 bytes as MessageType (uint32 LE) so non-zero reserved would
+	// break protocol parsing. We stash them on the returned endpoint wrapper so the
+	// upper sing-box layer can recover them via Peer.Endpoint() type assertion.
+	var reservedCapture [3]uint8
 	if n > 3 {
 		b := packets[0]
+		reservedCapture[0] = b[1]
+		reservedCapture[1] = b[2]
+		reservedCapture[2] = b[3]
 		clear(b[1:4])
 	}
-	eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
+	eps[0] = remoteEndpoint{
+		addr:     M.SocksaddrFromNet(addr).Unwrap().AddrPort(),
+		reserved: reservedCapture,
+	}
 	count = 1
 	return
 }
@@ -170,7 +181,7 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 		time.Sleep(time.Second)
 		return err
 	}
-	destination := netip.AddrPort(ep.(remoteEndpoint))
+	destination := ep.(remoteEndpoint).addr
 	for _, buf := range bufs {
 		if offset > 0 {
 			buf = buf[offset:]
@@ -199,7 +210,7 @@ func (c *ClientBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	return remoteEndpoint(ap), nil
+	return remoteEndpoint{addr: ap}, nil
 }
 
 func (c *ClientBind) BatchSize() int {
@@ -260,7 +271,38 @@ func (w *wireConn) Close() error {
 
 var _ conn.Endpoint = (*remoteEndpoint)(nil)
 
-type remoteEndpoint netip.AddrPort
+// remoteEndpoint wraps a UDP AddrPort plus the WireGuard packet's reserved bytes
+// (header bytes 1-3) that were observed at receive time. It implements conn.Endpoint
+// so wireguard-go transparently passes it from Bind.receive → peer.endpoint.val,
+// and sing-box upper layers can type-assert it back via peer.Endpoint() to read
+// the reserved bytes for routing decisions.
+//
+// [nvpn-reserved-routing] Reserved is captured BEFORE we zero out buf[1:4] in
+// receive(); the zeroing is required because wireguard-go reads the first 4 bytes
+// as MessageType (uint32 little-endian), so non-zero reserved would break protocol
+// parsing. The wrapper lets us recover the captured bytes later without touching
+// the wireguard-go pipeline.
+type remoteEndpoint struct {
+	addr     netip.AddrPort
+	reserved [3]uint8
+}
+
+// Reserved returns the WG header reserved 3 bytes captured when this endpoint was
+// first observed (server mode: from incoming client packet; client mode: zero,
+// since outbound bind constructs endpoints without packet inspection).
+//
+// [nvpn-reserved-routing]
+func (e remoteEndpoint) Reserved() [3]uint8 {
+	return e.reserved
+}
+
+// AddrPort returns the UDP source/destination address of this endpoint.
+//
+// [nvpn-reserved-routing] Replaces the legacy bare-AddrPort type conversion idiom
+// (`netip.AddrPort(ep.(remoteEndpoint))`) which no longer compiles after wrapping.
+func (e remoteEndpoint) AddrPort() netip.AddrPort {
+	return e.addr
+}
 
 func (e remoteEndpoint) ClearSrc() {
 }
@@ -270,16 +312,16 @@ func (e remoteEndpoint) SrcToString() string {
 }
 
 func (e remoteEndpoint) DstToString() string {
-	return (netip.AddrPort)(e).String()
+	return e.addr.String()
 }
 
 func (e remoteEndpoint) DstToBytes() []byte {
-	b, _ := (netip.AddrPort)(e).MarshalBinary()
+	b, _ := e.addr.MarshalBinary()
 	return b
 }
 
 func (e remoteEndpoint) DstIP() netip.Addr {
-	return (netip.AddrPort)(e).Addr()
+	return e.addr.Addr()
 }
 
 func (e remoteEndpoint) SrcIP() netip.Addr {

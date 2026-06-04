@@ -1,0 +1,64 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    { "type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 7890 }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-exit1",
+      "system": false,
+      "private_key": "eFWuXevtkykktaU1r0T0DNmeCMJzDBfMDRys1Pka4WY=",
+      "address": ["10.10.0.1/32"],
+      "peers": [{
+        "public_key": "PtMZSNFYvNwNsxQ6OLv8s7Ha9THt0W7KzyN4qv+DL2Q=",
+        "address": "10.20.1.1",
+        "port": 51999,
+        "allowed_ips": ["0.0.0.0/0"],
+        "reserved": [0, 0, 1],
+        "persistent_keepalive_interval": 25
+      }]
+    },
+    {
+      "type": "wireguard",
+      "tag": "wg-exit2",
+      "system": false,
+      "private_key": "oIj1Jt8RGp+u68V5L9tg3Z7fdkNzBmXus+r/USUHx3s=",
+      "address": ["10.10.0.2/32"],
+      "peers": [{
+        "public_key": "PtMZSNFYvNwNsxQ6OLv8s7Ha9THt0W7KzyN4qv+DL2Q=",
+        "address": "10.20.2.1",
+        "port": 51999,
+        "allowed_ips": ["0.0.0.0/0"],
+        "reserved": [0, 0, 2],
+        "persistent_keepalive_interval": 25
+      }]
+    },
+    {
+      "type": "wireguard",
+      "tag": "wg-exit3",
+      "system": false,
+      "private_key": "2EYbZZpWxA0qDGuFQXrUhVgZu4tnBNCikWRxpBq6YWY=",
+      "address": ["10.10.0.3/32"],
+      "peers": [{
+        "public_key": "PtMZSNFYvNwNsxQ6OLv8s7Ha9THt0W7KzyN4qv+DL2Q=",
+        "address": "10.20.3.1",
+        "port": 51999,
+        "allowed_ips": ["0.0.0.0/0"],
+        "reserved": [0, 0, 3],
+        "persistent_keepalive_interval": 25
+      }]
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": {
+    "final": "direct",
+    "rules": [
+      { "domain_suffix": ["a.test"], "outbound": "wg-exit1" },
+      { "domain_suffix": ["b.test"], "outbound": "wg-exit2" },
+      { "domain_suffix": ["c.test"], "outbound": "wg-exit3" }
+    ]
+  }
+}

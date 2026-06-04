@@ -254,6 +254,41 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 	return e.allowedIPs.Lookup(address.AsSlice())
 }
 
+// LookupReservedByInnerIP returns the WG reserved 3 bytes most recently observed
+// on packets from the peer whose allowed_ips matches the given inner src address.
+// Returns zeros + false if no peer matches, the peer has no endpoint yet (no
+// authenticated packets received), or the endpoint type is unrecognized.
+//
+// Two endpoint wrapper types are recognized:
+//   - sing-box's own remoteEndpoint (used by ClientBind for non-WireGuardListener dialers)
+//   - upstream conn.StdNetEndpoint (used by StdNetBind when the dialer implements WireGuardListener)
+//
+// Both expose the captured reserved 3 bytes; we type-switch to find the right field.
+//
+// [nvpn-reserved-routing] Drives server-side per-tenant routing: client sends WG
+// packets with reserved=X; the receive path stashes X on the endpoint wrapper;
+// wireguard-go stores it via peer.SetEndpointFromPacket; we recover it here when
+// a new inner connection (TCP SYN / UDP first packet) needs to be routed to a
+// tenant-specific outbound.
+func (e *Endpoint) LookupReservedByInnerIP(address netip.Addr) ([3]uint8, bool) {
+	peer := e.Lookup(address)
+	if peer == nil {
+		return [3]uint8{}, false
+	}
+	rawEndpoint := peer.Endpoint()
+	if rawEndpoint == nil {
+		return [3]uint8{}, false
+	}
+	switch ep := rawEndpoint.(type) {
+	case remoteEndpoint:
+		return ep.Reserved(), true
+	case *conn.StdNetEndpoint:
+		return ep.Reserved, true
+	default:
+		return [3]uint8{}, false
+	}
+}
+
 func (e *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
 	if e.natDevice == nil {
 		return nil, os.ErrInvalid
@@ -427,37 +462,60 @@ func (e *Endpoint) UpdatePeers(newRawPeers []PeerOptions) error {
 	}
 
 	// ── 更新 bind 的 reservedForEndpoint —— 也走 delta 而非 ClearAll ──
-	if e.bind != nil {
-		if cb, ok := e.bind.(*ClientBind); ok {
-			// 删 removed peer 的老条目
-			for _, p := range diff.removed {
-				if p.endpoint.IsValid() {
-					cb.RemoveReservedForEndpoint(p.endpoint)
-				}
-			}
-			// modified peer：删老 endpoint 条目（可能跟新的不一样），加新条目
-			for _, mod := range diff.modified {
-				if mod.old.endpoint.IsValid() && mod.old.endpoint != mod.new.endpoint {
-					cb.RemoveReservedForEndpoint(mod.old.endpoint)
-				}
-				if mod.new.reserved != [3]uint8{} && mod.new.endpoint.IsValid() {
-					cb.SetReservedForEndpoint(mod.new.endpoint, mod.new.reserved)
-				} else if mod.new.endpoint.IsValid() && mod.old.reserved != [3]uint8{} {
-					// reserved 从非 0 改 0：显式清掉
-					cb.RemoveReservedForEndpoint(mod.new.endpoint)
-				}
-			}
-		}
-		// added peer：写新条目（对 upstream StdNetBind / ClientBind 都适用）
-		for _, p := range diff.added {
-			if p.reserved != [3]uint8{} && p.endpoint.IsValid() {
-				e.bind.SetReservedForEndpoint(p.endpoint, p.reserved)
-			}
-		}
-	}
+	applyReservedDiffToBind(e.bind, diff)
 
 	e.peers = newPeers
 	return nil
+}
+
+// applyReservedDiffToBind 把 peer diff 转成对 bind.reservedForEndpoint 的增量更新。
+// 抽出来是为了让单测能 mock bind 验证调用语义（UpdatePeers 主体需要真 wireguard-go
+// device 才能跑 IpcSet，太重）。
+//
+// 调用方语义：
+//   - added peers 写新条目（StdNetBind / ClientBind 都适用，走 conn.Bind 接口）
+//   - modified peers 用新 reserved 覆盖（同上 —— 早期版本只在 *ClientBind 分支处理
+//     modified，结果默认 dialer 走 StdNetBind 时 reload 改 reserved 不生效，被
+//     test/reserved/T_RR_6 抓到）
+//   - removed peers 和 modified-but-reserved-cleared 的清理：只能走 ClientBind 私有
+//     API（RemoveReservedForEndpoint 没在 conn.Bind 接口里）。StdNetBind 上的 stale
+//     条目会 leak，跟踪在 task #195。
+func applyReservedDiffToBind(bind conn.Bind, diff peerDiffResult) {
+	if bind == nil {
+		return
+	}
+	// modified peer 的 reserved 更新对 ClientBind / StdNetBind 都要做。
+	for _, mod := range diff.modified {
+		if mod.new.reserved != [3]uint8{} && mod.new.endpoint.IsValid() {
+			bind.SetReservedForEndpoint(mod.new.endpoint, mod.new.reserved)
+		}
+	}
+	if cb, ok := bind.(*ClientBind); ok {
+		// 删 removed peer 的老条目
+		for _, p := range diff.removed {
+			if p.endpoint.IsValid() {
+				cb.RemoveReservedForEndpoint(p.endpoint)
+			}
+		}
+		// modified peer 的额外 ClientBind 专属清理：
+		//   1) endpoint 改了 → 删老 endpoint 条目
+		//   2) reserved 从非 0 改 0 → 删（上面 hoist 的 SetReservedForEndpoint 这种
+		//      情况不会调用，因为 mod.new.reserved 是 0）
+		for _, mod := range diff.modified {
+			if mod.old.endpoint.IsValid() && mod.old.endpoint != mod.new.endpoint {
+				cb.RemoveReservedForEndpoint(mod.old.endpoint)
+			}
+			if mod.new.reserved == ([3]uint8{}) && mod.new.endpoint.IsValid() && mod.old.reserved != [3]uint8{} {
+				cb.RemoveReservedForEndpoint(mod.new.endpoint)
+			}
+		}
+	}
+	// added peer：写新条目（StdNetBind / ClientBind 都适用）
+	for _, p := range diff.added {
+		if p.reserved != [3]uint8{} && p.endpoint.IsValid() {
+			bind.SetReservedForEndpoint(p.endpoint, p.reserved)
+		}
+	}
 }
 
 // prefixSliceEqualSet 判断两个 prefix slice 作为集合是否相等（不考虑顺序）。

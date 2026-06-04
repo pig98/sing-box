@@ -26,8 +26,10 @@ FROM alpine:3.19
 RUN apk add --no-cache bash curl caddy coreutils iproute2
 COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
 COPY sing-box/test/reserved/server.json /etc/sb/server.json
+COPY sing-box/test/reserved/server-phase2.json /etc/sb/server-phase2.json
 COPY sing-box/test/reserved/client.json /etc/sb/client.json
 COPY sing-box/test/reserved/client-swapped.json /etc/sb/client-swapped.json
+COPY sing-box/test/reserved/client-phase2.json /etc/sb/client-phase2.json
 COPY sing-box/test/reserved/Caddyfile /etc/Caddyfile
 COPY sing-box/test/reserved/run-test.sh /usr/local/bin/run-test.sh
 RUN chmod +x /usr/local/bin/run-test.sh

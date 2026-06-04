@@ -288,11 +288,23 @@ func (w *stackDevice) ReadMeta(bufs [][]byte, sizes []int, meta []wgTun.PacketMe
 // captured by the bind; we parse the inner 5-tuple and stash the reserved
 // in the per-flow cache so a later NewConnectionEx call (when the inner TCP
 // SYN materialises) can look it up race-free.
+// WriteMeta is the MetaAwareDevice counterpart of Write. On the server side
+// each decrypted inner packet arrives with the WG header reserved bytes
+// captured by the bind; we parse the inner 5-tuple and stash the reserved
+// in the per-flow cache so a later NewConnectionEx call (when the inner TCP
+// SYN materialises) can look it up race-free.
+//
+// Skips cache.Set when reserved is all-zero: phase 1 / non-reserved flows
+// would otherwise fill the cache with useless entries and crowd out legit
+// per-flow records under maxSize pressure.
 func (w *stackDevice) WriteMeta(bufs [][]byte, meta []wgTun.PacketMeta, offset int) (count int, err error) {
 	if w.flowCache != nil {
 		for i, b := range bufs {
 			if i >= len(meta) {
 				break
+			}
+			if meta[i].Reserved == ([3]uint8{}) {
+				continue
 			}
 			pkt := b[offset:]
 			if len(pkt) == 0 {

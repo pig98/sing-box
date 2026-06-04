@@ -384,9 +384,129 @@ else
 fi
 
 # ── 清理 ──────────────────────────────────────────────────────────────────────
-info "清理..."
-kill $CLIENT_PID $SERVER_PID $CADDY_PID 2>/dev/null
-wait 2>/dev/null
+info "清理 phase1..."
+kill $CLIENT_PID $SERVER_PID 2>/dev/null
+wait $CLIENT_PID $SERVER_PID 2>/dev/null
+
+# ── Phase 2: per-flow reserved 单 tunnel ────────────────────────────────────
+# 验证：1 client × 1 wg tunnel × 1 peer，client 端 route 规则按域名打不同
+# wg_reserved_mark_out → 服务端 1 endpoint × 1 peer 按 wg_reserved_mark 路由
+# 到不同 outbound。每个 inner flow 自己的 reserved 被 wg-go fork 的 per-flow
+# 接口（ReservedAwareBind.SendWithReserved + MetaAwareDevice.ReadMeta/WriteMeta）
+# + sing-box per-flow cache 端到端传送。
+#
+# Phase 2 跟 Phase 1 (per-peer) 关键区别：
+#   - 客户端只有 1 个 wg endpoint（不是 3 个），所有出向流量 share 1 个 tunnel
+#   - 客户端 route rule 用新字段 wg_reserved_mark_out 决定 per-flow reserved
+#   - 服务端只有 1 个 wg endpoint × 1 个 peer
+info ""
+info "[Phase 2] 启动 per-flow 单 tunnel 拓扑"
+cp /etc/sb/server-phase2.json /etc/sb/server.json
+cp /etc/sb/client-phase2.json /etc/sb/client.json
+SERVER_LOG=/tmp/server-phase2.log
+CLIENT_LOG=/tmp/client-phase2.log
+
+info "启动 sing-box server (主 netns, phase2, 1 peer)"
+sing-box-nvpn run -c /etc/sb/server.json > $SERVER_LOG 2>&1 &
+SERVER_PID=$!
+sleep 1.5
+if ! kill -0 $SERVER_PID 2>/dev/null; then
+    fail "phase2 server 启动失败"
+    cat $SERVER_LOG
+    exit 1
+fi
+
+info "启动 sing-box client (c netns, phase2, 1 wg endpoint × wg_reserved_mark_out 3 个 rule)"
+ip netns exec c sing-box-nvpn run -c /etc/sb/client.json > $CLIENT_LOG 2>&1 &
+CLIENT_PID=$!
+sleep 2.0
+if ! kill -0 $CLIENT_PID 2>/dev/null; then
+    fail "phase2 client 启动失败"
+    cat $CLIENT_LOG
+    exit 1
+fi
+info "phase2 server PID=$SERVER_PID, client PID=$CLIENT_PID"
+
+snap_p2() {
+    pe1=$(grep -c "outbound/direct\[to-exit1\]" $SERVER_LOG)
+    pe2=$(grep -c "outbound/direct\[to-exit2\]" $SERVER_LOG)
+    pe3=$(grep -c "outbound/direct\[to-exit3\]" $SERVER_LOG)
+    pdefault=$(grep -c "outbound/direct\[to-default\]" $SERVER_LOG)
+}
+
+# ── T_RR_11: per-flow a.test → reserved=1 → to-exit1 ────────────────────────
+snap_p2; BASE_P2E1=$pe1; BASE_P2E2=$pe2; BASE_P2E3=$pe3
+info "[T_RR_11] curl a.test → wg_reserved_mark_out=1 → server 端 outbound to-exit1"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_11a curl a.test 通"
+else
+    fail "T_RR_11a curl a.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_p2
+D1=$((pe1 - BASE_P2E1)); D2=$((pe2 - BASE_P2E2)); D3=$((pe3 - BASE_P2E3))
+if [ "$D1" -ge 1 ] && [ "$D2" = "0" ] && [ "$D3" = "0" ]; then
+    pass "T_RR_11b a.test → to-exit1（增量 Δe1=$D1 Δe2=$D2 Δe3=$D3）"
+else
+    fail "T_RR_11b a.test 路由错（增量 Δe1=$D1 Δe2=$D2 Δe3=$D3，期望 Δe1≥1, 其他 0）"
+    tail -20 $SERVER_LOG
+fi
+
+# ── T_RR_12: per-flow b.test → reserved=2 → to-exit2 ────────────────────────
+snap_p2; BASE_P2E1=$pe1; BASE_P2E2=$pe2; BASE_P2E3=$pe3
+info "[T_RR_12] curl b.test → wg_reserved_mark_out=2 → to-exit2"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://b.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_12a curl b.test 通"
+else
+    fail "T_RR_12a curl b.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_p2
+D1=$((pe1 - BASE_P2E1)); D2=$((pe2 - BASE_P2E2)); D3=$((pe3 - BASE_P2E3))
+if [ "$D2" -ge 1 ] && [ "$D1" = "0" ] && [ "$D3" = "0" ]; then
+    pass "T_RR_12b b.test → to-exit2 (单 tunnel 不同 flow，per-flow reserved 切换成功)"
+else
+    fail "T_RR_12b b.test 路由错（增量 Δe1=$D1 Δe2=$D2 Δe3=$D3）"
+    tail -20 $SERVER_LOG
+fi
+
+# ── T_RR_13: per-flow c.test → reserved=3 → to-exit3 ────────────────────────
+snap_p2; BASE_P2E1=$pe1; BASE_P2E2=$pe2; BASE_P2E3=$pe3
+info "[T_RR_13] curl c.test → wg_reserved_mark_out=3 → to-exit3"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://c.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_13a curl c.test 通"
+else
+    fail "T_RR_13a curl c.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+snap_p2
+D1=$((pe1 - BASE_P2E1)); D2=$((pe2 - BASE_P2E2)); D3=$((pe3 - BASE_P2E3))
+if [ "$D3" -ge 1 ] && [ "$D1" = "0" ] && [ "$D2" = "0" ]; then
+    pass "T_RR_13b c.test → to-exit3 (per-flow 三方向都对)"
+else
+    fail "T_RR_13b c.test 路由错（增量 Δe1=$D1 Δe2=$D2 Δe3=$D3）"
+    tail -20 $SERVER_LOG
+fi
+
+# ── T_RR_14: 流量隔离 —— phase2 跑完没有 1 个错落 to-default ────────────────
+snap_p2
+if [ "$pdefault" = "0" ]; then
+    pass "T_RR_14 phase 2 to-default Δ=0 (per-flow reserved 端到端都对得上)"
+else
+    fail "T_RR_14 phase 2 有 $pdefault 条漏到 to-default（per-flow 链路某处掉了 reserved）"
+    tail -25 $SERVER_LOG
+fi
+
+info "清理 phase2..."
+kill $CLIENT_PID $SERVER_PID 2>/dev/null
+wait $CLIENT_PID $SERVER_PID 2>/dev/null
+kill $CADDY_PID 2>/dev/null
 ip netns del c 2>/dev/null || true
 
 echo ""

@@ -248,48 +248,69 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
-	// Phase 2: if the route engine set a per-flow reserved on the metadata,
-	// register it in the wg endpoint's flow cache keyed by this dial's
-	// destination 5-tuple. The TUN device's ReadMeta then looks it up by
-	// inner packet 5-tuple at send time and the WG outbound stamps it on
-	// every WG packet for this flow.
-	if md := adapter.ContextFrom(ctx); md != nil && md.WireGuardReservedOutbound != ([3]uint8{}) {
-		if fc := w.endpoint.FlowCache(); fc != nil {
-			proto := uint8(6) // TCP
-			if network == N.NetworkUDP {
-				proto = 17
-			}
-			// Source addr/port not yet known at dial time (gVisor picks them
-			// when the conn is created); register with the wg endpoint's
-			// inner address as src. The cache lookup on outgoing packets
-			// matches by inner src addr too.
-			var srcAddr netip.Addr
-			if destination.IsIPv6() {
-				srcAddr = w.endpoint.TunDevice().Inet6Address()
-			} else {
-				srcAddr = w.endpoint.TunDevice().Inet4Address()
-			}
-			tup := wireguard.FlowTuple{
-				SrcAddr:  srcAddr,
-				DstAddr:  destination.Addr,
-				DstPort:  destination.Port,
-				Protocol: proto,
-				// SrcPort 0 — partial match at lookup time covers all source
-				// ports from this client to this destination.
-			}
-			fc.Set(tup, md.WireGuardReservedOutbound)
-		}
+	// Phase 2 per-flow reserved: read the route engine's per-flow mark from
+	// metadata so registerFlowReserved() below can stash it in the flow cache
+	// after DNS resolution (we need the resolved IPs to form the cache key).
+	var perFlowReserved [3]uint8
+	if md := adapter.ContextFrom(ctx); md != nil {
+		perFlowReserved = md.WireGuardReservedOutbound
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, err
 		}
+		if perFlowReserved != ([3]uint8{}) {
+			for _, addr := range destinationAddresses {
+				w.registerFlowReserved(network, addr, destination.Port, perFlowReserved)
+			}
+		}
 		return N.DialSerial(ctx, w.endpoint, network, destination, destinationAddresses)
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
+	if perFlowReserved != ([3]uint8{}) {
+		w.registerFlowReserved(network, destination.Addr, destination.Port, perFlowReserved)
+	}
 	return w.endpoint.DialContext(ctx, network, destination)
+}
+
+// registerFlowReserved stashes (clientInner src, dst, dstPort, proto) →
+// reserved into the wg endpoint's per-flow cache. ReadMeta reads the cache
+// by the same key (with SrcPort normalised to 0) so per-flow reserved gets
+// stamped onto every outgoing WG packet for this dst+port.
+//
+// No-op when the TUN device does not have an inner address of the required
+// family (cache key would carry an invalid SrcAddr which never matches the
+// actual outgoing packet's 5-tuple).
+func (w *Endpoint) registerFlowReserved(network string, dstAddr netip.Addr, dstPort uint16, reserved [3]uint8) {
+	fc := w.endpoint.FlowCache()
+	if fc == nil {
+		return
+	}
+	proto := uint8(6) // TCP
+	if network == N.NetworkUDP {
+		proto = 17
+	}
+	var srcAddr netip.Addr
+	if dstAddr.Is6() {
+		srcAddr = w.endpoint.TunDevice().Inet6Address()
+	} else {
+		srcAddr = w.endpoint.TunDevice().Inet4Address()
+	}
+	if !srcAddr.IsValid() {
+		// TUN device doesn't have a matching-family inner address; cache key
+		// would be invalid and never hit at ReadMeta time.
+		return
+	}
+	tup := wireguard.FlowTuple{
+		SrcAddr:  srcAddr,
+		DstAddr:  dstAddr,
+		DstPort:  dstPort,
+		Protocol: proto,
+		// SrcPort 0 — gVisor picks at conn create; ReadMeta normalises lookup.
+	}
+	fc.Set(tup, reserved)
 }
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
@@ -297,12 +318,27 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 	if !w.started.Load() {
 		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
 	}
+	// Phase 2 per-flow reserved: same logic as DialContext but for the UDP
+	// outbound (ListenSerial / ListenPacket entry). DNS-resolved IPs each get
+	// registered so packets to any of them carry the per-flow reserved.
+	var perFlowReserved [3]uint8
+	if md := adapter.ContextFrom(ctx); md != nil {
+		perFlowReserved = md.WireGuardReservedOutbound
+	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
+		if perFlowReserved != ([3]uint8{}) {
+			for _, addr := range destinationAddresses {
+				w.registerFlowReserved(N.NetworkUDP, addr, destination.Port, perFlowReserved)
+			}
+		}
 		return N.ListenSerial(ctx, w.endpoint, destination, destinationAddresses)
+	}
+	if perFlowReserved != ([3]uint8{}) && destination.Addr.IsValid() {
+		w.registerFlowReserved(N.NetworkUDP, destination.Addr, destination.Port, perFlowReserved)
 	}
 	packetConn, err := w.endpoint.ListenPacket(ctx, destination)
 	if err != nil {

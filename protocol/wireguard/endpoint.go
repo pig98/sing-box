@@ -187,6 +187,12 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	}
 	if reserved, ok := w.endpoint.LookupReservedByInnerFlow(tup); ok {
 		metadata.WireGuardReserved = reserved
+		// Phase 3: 24-bit reserved → uint32 SO_MARK override. Skipped when
+		// reserved is all-zero (== "no tag" semantic) so downstream dialer's
+		// static routing_mark — or no mark — keeps acting normally.
+		if reserved != ([3]uint8{}) {
+			metadata.RoutingMarkOverride = uint32(reserved[0])<<16 | uint32(reserved[1])<<8 | uint32(reserved[2])
+		}
 	}
 	for _, localPrefix := range w.localAddresses {
 		if localPrefix.Contains(destination.Addr) {
@@ -221,6 +227,12 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	}
 	if reserved, ok := w.endpoint.LookupReservedByInnerFlow(tup); ok {
 		metadata.WireGuardReserved = reserved
+		// Phase 3: 24-bit reserved → uint32 SO_MARK override. Same gating as
+		// the TCP path: zero reserved == no tag, skip the override so legacy
+		// dialer behaviour stays intact.
+		if reserved != ([3]uint8{}) {
+			metadata.RoutingMarkOverride = uint32(reserved[0])<<16 | uint32(reserved[1])<<8 | uint32(reserved[2])
+		}
 	}
 	for _, localPrefix := range w.localAddresses {
 		if localPrefix.Contains(destination.Addr) {

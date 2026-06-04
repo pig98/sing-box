@@ -1,0 +1,25 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-server",
+      "system": false,
+      "listen_port": 51999,
+      "private_key": "8N9ZWChRq+ep5M+1CQsDESdLzgriMkL0YNqScIBvZ1o=",
+      "address": ["10.10.0.254/16"],
+      "peers": [
+        {
+          "public_key": "sOIF+k/4B1SinEWhDNxPN80ydB65j+DHM9ZeblXtKWQ=",
+          "allowed_ips": ["10.10.0.1/32"]
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "out" }
+  ],
+  "route": {
+    "final": "out"
+  }
+}

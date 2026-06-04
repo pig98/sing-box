@@ -64,6 +64,17 @@ type InboundContext struct {
 	// SendWithReserved path can write it into each outgoing packet's header.
 	WireGuardReservedOutbound [3]uint8
 
+	// RoutingMarkOverride, when non-zero, overrides the outbound dialer's static
+	// routing_mark for this dial. Used by the WG inbound to plumb the captured
+	// reserved 3 bytes (cast to uint32) straight into SO_MARK without requiring
+	// the user to declare M outbounds + M route rules — a single direct outbound
+	// plus an nft mark→SNAT mapping suffices for the per-flow SNAT use case.
+	//
+	// Precedence: outbound's static DialerOptions.RoutingMark (if > 0) takes
+	// priority. Override only fills when static is unset, so legacy M-outbound
+	// configs keep behaving identically.
+	RoutingMarkOverride uint32
+
 	// sniffer
 
 	Protocol     string

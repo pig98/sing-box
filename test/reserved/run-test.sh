@@ -506,6 +506,138 @@ fi
 info "清理 phase2..."
 kill $CLIENT_PID $SERVER_PID 2>/dev/null
 wait $CLIENT_PID $SERVER_PID 2>/dev/null
+
+# ── Phase 3: 1 outbound 0 rule，SO_MARK 自动从 WG reserved 派生 ───────────────
+# server.json 退化成 "endpoints + 1 default outbound + final"，没有任何 route
+# 规则跟 routing_mark 静态配置。验证：client 端用 phase 2 的 wg_reserved_mark_out
+# 1/2/3 分别打 mark，server 端 dialer 看到 metadata.RoutingMarkOverride 非 0
+# 就 setsockopt(SO_MARK)。用 nft mangle output 计数器验证 mark 真打上了。
+info ""
+info "[Phase 3] 启动 1-outbound 简化拓扑（验证 SO_MARK 自动从 reserved 派生）"
+cp /etc/sb/server-phase3.json /etc/sb/server.json
+SERVER_LOG=/tmp/server-phase3.log
+
+# 装一组 nft 计数器（mangle output 不改包，仅统计 SO_MARK 命中）
+nft -f - <<'EOF'
+table inet mark_test {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta mark 0x1 counter comment "mark-1"
+        meta mark 0x2 counter comment "mark-2"
+        meta mark 0x3 counter comment "mark-3"
+    }
+}
+EOF
+
+info "启动 sing-box server (phase 3 简化 config)"
+sing-box-nvpn run -c /etc/sb/server.json > $SERVER_LOG 2>&1 &
+SERVER_PID=$!
+sleep 1.5
+if ! kill -0 $SERVER_PID 2>/dev/null; then
+    fail "phase3 server 启动失败"
+    cat $SERVER_LOG
+    exit 1
+fi
+
+# client 沿用 phase 2 swap 后的版本（已经被 phase 2 的 reload 改到 swap 了）
+# 或者直接用 client-phase2.json（per-flow 单 tunnel）
+cp /etc/sb/client-phase2.json /etc/sb/client.json
+info "启动 sing-box client (c netns, 用 phase2 per-flow 单 tunnel)"
+ip netns exec c sing-box-nvpn run -c /etc/sb/client.json > $CLIENT_LOG 2>&1 &
+CLIENT_PID=$!
+sleep 2.0
+if ! kill -0 $CLIENT_PID 2>/dev/null; then
+    fail "phase3 client 启动失败"
+    cat $CLIENT_LOG
+    exit 1
+fi
+info "phase3 server PID=$SERVER_PID, client PID=$CLIENT_PID"
+
+nft_count() {
+    # nft -j outputs "packets": N (with optional space). Match both forms.
+    nft -j list table inet mark_test 2>/dev/null \
+        | grep -oE '"packets":[[:space:]]*[0-9]+' \
+        | grep -oE '[0-9]+'
+}
+
+# 三发 curl，每发 1 个 mark
+mark_counts=($(nft_count))
+BASE_M1=${mark_counts[0]:-0}; BASE_M2=${mark_counts[1]:-0}; BASE_M3=${mark_counts[2]:-0}
+info "[T_RR_15] curl a.test → reserved=1 → SO_MARK=0x1 (nft mark counter 应增加)"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_15a curl a.test 通"
+else
+    fail "T_RR_15a curl a.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+mark_counts=($(nft_count))
+DM1=$((${mark_counts[0]:-0} - BASE_M1))
+DM2=$((${mark_counts[1]:-0} - BASE_M2))
+DM3=$((${mark_counts[2]:-0} - BASE_M3))
+if [ "$DM1" -ge 1 ] && [ "$DM2" = "0" ] && [ "$DM3" = "0" ]; then
+    pass "T_RR_15b nft mark 计数 ΔM1=$DM1 ΔM2=$DM2 ΔM3=$DM3（reserved→SO_MARK 自动生效）"
+else
+    fail "T_RR_15b nft mark 计数错（ΔM1=$DM1 ΔM2=$DM2 ΔM3=$DM3，期望 ΔM1≥1 其他 0）"
+fi
+
+# T_RR_16: b.test
+BASE_M1=${mark_counts[0]:-0}; BASE_M2=${mark_counts[1]:-0}; BASE_M3=${mark_counts[2]:-0}
+info "[T_RR_16] curl b.test → reserved=2 → SO_MARK=0x2"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://b.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_16a curl b.test 通"
+else
+    fail "T_RR_16a curl b.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+mark_counts=($(nft_count))
+DM1=$((${mark_counts[0]:-0} - BASE_M1))
+DM2=$((${mark_counts[1]:-0} - BASE_M2))
+DM3=$((${mark_counts[2]:-0} - BASE_M3))
+if [ "$DM2" -ge 1 ] && [ "$DM1" = "0" ] && [ "$DM3" = "0" ]; then
+    pass "T_RR_16b nft ΔM2=$DM2（b.test 走 mark=2）"
+else
+    fail "T_RR_16b nft 计数错（ΔM1=$DM1 ΔM2=$DM2 ΔM3=$DM3）"
+fi
+
+# T_RR_17: c.test
+BASE_M1=${mark_counts[0]:-0}; BASE_M2=${mark_counts[1]:-0}; BASE_M3=${mark_counts[2]:-0}
+info "[T_RR_17] curl c.test → reserved=3 → SO_MARK=0x3"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://c.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_17a curl c.test 通"
+else
+    fail "T_RR_17a curl c.test 失败 (HTTP $RESULT)"
+fi
+sleep 0.5
+mark_counts=($(nft_count))
+DM1=$((${mark_counts[0]:-0} - BASE_M1))
+DM2=$((${mark_counts[1]:-0} - BASE_M2))
+DM3=$((${mark_counts[2]:-0} - BASE_M3))
+if [ "$DM3" -ge 1 ] && [ "$DM1" = "0" ] && [ "$DM2" = "0" ]; then
+    pass "T_RR_17b nft ΔM3=$DM3（c.test 走 mark=3）"
+else
+    fail "T_RR_17b nft 计数错（ΔM1=$DM1 ΔM2=$DM2 ΔM3=$DM3）"
+fi
+
+# T_RR_18: server log 验证 —— phase 3 只有一个 outbound "out"，所有命中都该
+# 落在它身上（没有任何 to-exit-* 或 to-default 出现），证明配置简化生效
+OUT_HITS=$(grep -c "outbound/direct\[out\]" $SERVER_LOG)
+NOT_OUT=$(grep -cE "outbound/direct\[(to-exit-?[0-9]+|to-default)\]" $SERVER_LOG)
+if [ "$OUT_HITS" -ge 3 ] && [ "$NOT_OUT" = "0" ]; then
+    pass "T_RR_18 server outbound 落点：[out]=$OUT_HITS [其他]=$NOT_OUT（单 outbound 跑通）"
+else
+    fail "T_RR_18 server outbound 落点错（[out]=$OUT_HITS [其他]=$NOT_OUT，期望 ≥3 / 0）"
+fi
+
+info "清理 phase3..."
+kill $CLIENT_PID $SERVER_PID 2>/dev/null
+wait $CLIENT_PID $SERVER_PID 2>/dev/null
+nft delete table inet mark_test 2>/dev/null || true
 kill $CADDY_PID 2>/dev/null
 ip netns del c 2>/dev/null || true
 

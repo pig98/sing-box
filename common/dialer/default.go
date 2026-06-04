@@ -44,6 +44,13 @@ type DefaultDialer struct {
 	fallbackNetworkType    []C.InterfaceType
 	networkFallbackDelay   time.Duration
 	networkLastFallback    common.TypedValue[time.Time]
+	// hasStaticMark records whether DialerOptions.RoutingMark was configured at
+	// NewDefault time. When false, the metadata-driven SO_MARK override path
+	// (adapter.InboundContext.RoutingMarkOverride, populated by the WG inbound
+	// from per-flow reserved bytes) is allowed to kick in per dial. When true,
+	// the static mark wins — legacy "M outbound + M static routing_mark"
+	// configs keep behaving identically.
+	hasStaticMark bool
 }
 
 func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDialer, error) {
@@ -202,6 +209,24 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 	if options.TCPMultiPath {
 		dialer4.SetMultipathTCP(true)
 	}
+	// Phase 3 plumbing: wrap each underlying net.Dialer with a ControlContext
+	// that runs the existing static Control chain first, then if NO static
+	// routing_mark was configured, looks at ctx.metadata.RoutingMarkOverride
+	// (set by the WG inbound from per-flow reserved bytes) and applies SO_MARK
+	// from it. This propagates through every DialContext / DialParallelInterface
+	// /DialParallelNetwork path on this dialer without per-call cloning.
+	//
+	// `net.Dialer.Control` is ignored when ControlContext is set, so we capture
+	// the static Control chain into a closure inside ControlContext.
+	hasStaticMark := options.RoutingMark > 0
+	wrapDialerControl(&dialer4, hasStaticMark)
+	wrapDialerControl(&dialer6, hasStaticMark)
+	wrapDialerControl(&udpDialer4, hasStaticMark)
+	wrapDialerControl(&udpDialer6, hasStaticMark)
+	// ListenConfig does not have ControlContext (Go std lib limitation), so the
+	// UDP listener path stays per-call cloning. Kept simple — see ListenPacket
+	// in this file.
+
 	tcpDialer4 := tfo.Dialer{Dialer: dialer4, DisableTFO: !options.TCPFastOpen}
 	tcpDialer6 := tfo.Dialer{Dialer: dialer6, DisableTFO: !options.TCPFastOpen}
 	return &DefaultDialer{
@@ -209,6 +234,7 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		dialer6:                tcpDialer6,
 		udpDialer4:             udpDialer4,
 		udpDialer6:             udpDialer6,
+		hasStaticMark:          hasStaticMark,
 		udpListener:            listener,
 		udpAddr4:               udpAddr4,
 		udpAddr6:               udpAddr6,
@@ -315,6 +341,26 @@ func (d *DefaultDialer) DialParallelInterface(ctx context.Context, network strin
 }
 
 func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	// Phase 3 SO_MARK override on UDP listener: net.ListenConfig has no
+	// ControlContext, so per-call clone the listener with the override mark
+	// appended to its Control chain. Same gating as the dialer wrapper —
+	// only kicks in when no static routing_mark is configured and ctx has a
+	// non-zero RoutingMarkOverride.
+	if !d.hasStaticMark {
+		if mark := contextRoutingMarkOverride(ctx); mark != 0 {
+			cloned := d.udpListener
+			cloned.Control = control.Append(cloned.Control, control.RoutingMark(mark))
+			return d.trackPacketConn(listener.ListenNetworkNamespace[net.PacketConn](d.netns, func() (net.PacketConn, error) {
+				if destination.IsIPv6() {
+					return cloned.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
+				} else if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
+					return cloned.ListenPacket(ctx, N.NetworkUDP+"4", d.udpAddr4)
+				} else {
+					return cloned.ListenPacket(ctx, N.NetworkUDP, d.udpAddr4)
+				}
+			}))
+		}
+	}
 	if d.networkStrategy == nil {
 		return d.trackPacketConn(listener.ListenNetworkNamespace[net.PacketConn](d.netns, func() (net.PacketConn, error) {
 			if destination.IsIPv6() {
@@ -387,4 +433,52 @@ func (d *DefaultDialer) trackPacketConn(conn net.PacketConn, err error) (net.Pac
 		return conn, err
 	}
 	return d.connectionManager.TrackPacketConn(conn), nil
+}
+
+// shouldApplyMarkOverride reports whether this dial / listen call should
+// override SO_MARK with the value carried on ctx's InboundContext.
+// Returns false when a static routing_mark was configured (static wins,
+// legacy behaviour preserved) or when ctx carries no override.
+func (d *DefaultDialer) shouldApplyMarkOverride(ctx context.Context) bool {
+	if d.hasStaticMark {
+		return false
+	}
+	return contextRoutingMarkOverride(ctx) != 0
+}
+
+// contextRoutingMarkOverride pulls metadata.RoutingMarkOverride off the ctx
+// (set by sing-box's WG inbound from per-flow reserved bytes). Returns 0
+// when no inbound context is attached or the override is unset.
+func contextRoutingMarkOverride(ctx context.Context) uint32 {
+	if md := adapter.ContextFrom(ctx); md != nil {
+		return md.RoutingMarkOverride
+	}
+	return 0
+}
+
+// wrapDialerControl converts d.Control (any static chain like bind_interface
+// + static routing_mark) into a ControlContext that calls the static chain
+// FIRST, then if no static mark was set, applies metadata.RoutingMarkOverride
+// as SO_MARK on top.
+//
+// Go's net.Dialer treats ControlContext != nil as authoritative (Control is
+// ignored), so we capture the static Control in a closure and keep it
+// addressable through this wrapper.
+func wrapDialerControl(d *net.Dialer, hasStaticMark bool) {
+	staticControl := d.Control
+	d.Control = nil
+	d.ControlContext = func(ctx context.Context, network, address string, conn syscall.RawConn) error {
+		if staticControl != nil {
+			if err := staticControl(network, address, conn); err != nil {
+				return err
+			}
+		}
+		if hasStaticMark {
+			return nil
+		}
+		if mark := contextRoutingMarkOverride(ctx); mark != 0 {
+			return control.RoutingMark(mark)(network, address, conn)
+		}
+		return nil
+	}
 }

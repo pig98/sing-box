@@ -23,11 +23,12 @@ RUN go build \
     ./cmd/sing-box/
 
 FROM alpine:3.19
-RUN apk add --no-cache bash curl caddy coreutils iproute2 iputils nftables jq
+RUN apk add --no-cache bash bc curl caddy coreutils iproute2 iputils nftables jq
 COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
 COPY sing-box/test/reserved/server.json /etc/sb/server.json
 COPY sing-box/test/reserved/server-phase2.json /etc/sb/server-phase2.json
 COPY sing-box/test/reserved/server-phase3.json /etc/sb/server-phase3.json
+COPY sing-box/test/reserved/server-phase3-cache.json /etc/sb/server-phase3-cache.json
 COPY sing-box/test/reserved/client.json /etc/sb/client.json
 COPY sing-box/test/reserved/client-swapped.json /etc/sb/client-swapped.json
 COPY sing-box/test/reserved/client-phase2.json /etc/sb/client-phase2.json

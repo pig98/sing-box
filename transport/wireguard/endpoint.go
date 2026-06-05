@@ -49,6 +49,15 @@ type Endpoint struct {
 	// rule sets metadata.WireGuardReservedOutbound. Lifecycle owned by the
 	// Endpoint (close at endpoint Close).
 	flowCache *PerFlowReservedCache
+	// endpointCacheStop signals the periodic endpoint-cache dumper to exit.
+	// nil when EndpointCacheFile is unset (feature off). Closed in Close().
+	endpointCacheStop chan struct{}
+	// endpointCacheDone is closed by the dumper goroutine on exit. Close()
+	// blocks on this BEFORE tearing down e.device — without the join the
+	// dumper could race a final dump against device.Close() and end up
+	// overwriting the on-disk snapshot with an empty one (LookupPeer returns
+	// nil for every peer after device.Close clears keyMap).
+	endpointCacheDone chan struct{}
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -229,6 +238,17 @@ func (e *Endpoint) Start(resolve bool) error {
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
 	}
 	e.allowedIPs = (*device.AllowedIPs)(unsafe.Pointer(reflect.Indirect(reflect.ValueOf(wgDevice)).FieldByName("allowedips").UnsafeAddr()))
+	// Endpoint cache restore + dumper. Order matters: restore BEFORE the
+	// dumper starts so the first dump (30s from now) captures the live state
+	// rather than just whatever we restored. The restore path also issues
+	// SendHandshakeInitiation against the loaded endpoints — see
+	// endpoint_cache.go header for design notes.
+	if e.options.EndpointCacheFile != "" {
+		e.restoreEndpointCacheBestEffort()
+		e.endpointCacheStop = make(chan struct{})
+		e.endpointCacheDone = make(chan struct{})
+		go e.runEndpointCacheDumper()
+	}
 	return nil
 }
 
@@ -250,6 +270,17 @@ func (e *Endpoint) Close() error {
 	if e.pauseCallback != nil {
 		e.pause.UnregisterCallback(e.pauseCallback)
 		e.pauseCallback = nil
+	}
+	// Stop the dumper + JOIN it before any final dump or device teardown.
+	// Without the join, a tick-driven dump could race with device.Close():
+	// after Close, LookupPeer returns nil for every configured peer and the
+	// dump writes an empty snapshot, erasing whatever we'd just saved.
+	if e.endpointCacheStop != nil {
+		close(e.endpointCacheStop)
+		<-e.endpointCacheDone
+		e.endpointCacheStop = nil
+		e.endpointCacheDone = nil
+		e.dumpEndpointCacheBestEffort()
 	}
 	if e.device != nil {
 		e.device.Down()
@@ -665,4 +696,155 @@ func (m peerModification) generateIpcLinesUpdate() string {
 		}
 	}
 	return b.String()
+}
+
+// endpointCacheDumpInterval is how often the dumper goroutine snapshots
+// live peer endpoints to disk. 30s matches the order of magnitude of
+// persistent_keepalive default — beyond that the lost-window-on-crash is
+// bounded by client's own re-handshake timer anyway. Tests / aggressive
+// deployments can override via EndpointOptions.EndpointCacheDumpInterval.
+const defaultEndpointCacheDumpInterval = 30 * time.Second
+
+func (e *Endpoint) endpointCacheDumpIntervalEffective() time.Duration {
+	if e.options.EndpointCacheDumpInterval > 0 {
+		return e.options.EndpointCacheDumpInterval
+	}
+	return defaultEndpointCacheDumpInterval
+}
+
+// restoreEndpointCacheBestEffort loads the on-disk cache (if any), then for
+// each entry that matches a configured peer:
+//
+//  1. Updates wg-go's per-peer endpoint via SetEndpointFromPacket so the
+//     next outbound packet goes to the right address even before any
+//     handshake.
+//  2. Restores bind.reservedForEndpoint for peers carrying a non-zero
+//     reserved triple (matches the Start()-time loop that does the same
+//     using peer.endpoint from config).
+//  3. Calls SendHandshakeInitiation to force the handshake immediately,
+//     instead of waiting for client persistent_keepalive (~25s typical).
+//
+// All failures are logged and swallowed — a corrupted cache or stale entry
+// must not prevent startup.
+func (e *Endpoint) restoreEndpointCacheBestEffort() {
+	cached, err := LoadEndpointCache(e.options.EndpointCacheFile)
+	if err != nil {
+		e.options.Logger.Warn("endpoint cache restore: load failed: ", err)
+		return
+	}
+	if len(cached) == 0 {
+		return
+	}
+	if e.bind == nil || e.device == nil {
+		return
+	}
+	restored := 0
+	for _, peer := range e.peers {
+		entry, ok := cached[peer.publicKeyHex]
+		if !ok || !entry.Endpoint.IsValid() {
+			continue
+		}
+		pkBytes, err := hex.DecodeString(peer.publicKeyHex)
+		if err != nil || len(pkBytes) != 32 {
+			continue
+		}
+		var pk device.NoisePublicKey
+		copy(pk[:], pkBytes)
+		wgPeer := e.device.LookupPeer(pk)
+		if wgPeer == nil {
+			continue
+		}
+		connEndpoint, err := e.bind.ParseEndpoint(entry.Endpoint.String())
+		if err != nil {
+			continue
+		}
+		wgPeer.SetEndpointFromPacket(connEndpoint)
+		// Keep the bind's reservedForEndpoint map in sync — same gating as
+		// Start()'s peer-config loop. Required when wg-server has per-peer
+		// reserved configured but the endpoint we restored differs from
+		// peer.endpoint at config time.
+		if peer.reserved != [3]uint8{} {
+			e.bind.SetReservedForEndpoint(entry.Endpoint, peer.reserved)
+		}
+		// wg-go's SendHandshakeInitiation has its own REKEY_TIMEOUT (5s)
+		// dedup; safe to call without our own gating. Error is best-effort
+		// — wg-go logs internally and the next dump cycle / client traffic
+		// will pick up the slack.
+		_ = wgPeer.SendHandshakeInitiation(false)
+		restored++
+	}
+	if restored > 0 {
+		e.options.Logger.Info("endpoint cache restore: ", restored, " peer(s) restored with force handshake")
+	}
+}
+
+// runEndpointCacheDumper is the long-running ticker goroutine. Stops on
+// either Endpoint.Close (via endpointCacheStop) or context cancellation.
+// Always closes endpointCacheDone on exit so Close can join.
+func (e *Endpoint) runEndpointCacheDumper() {
+	defer close(e.endpointCacheDone)
+	ticker := time.NewTicker(e.endpointCacheDumpIntervalEffective())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.endpointCacheStop:
+			return
+		case <-e.options.Context.Done():
+			return
+		case <-ticker.C:
+			e.dumpEndpointCacheBestEffort()
+		}
+	}
+}
+
+// dumpEndpointCacheBestEffort writes the current peer endpoint snapshot to
+// disk. Failures are logged and ignored — the caller (ticker or Close) just
+// gets a no-op on transient IO error and tries again on next tick.
+func (e *Endpoint) dumpEndpointCacheBestEffort() {
+	if e.options.EndpointCacheFile == "" || e.device == nil {
+		return
+	}
+	snapshot := e.collectEndpointSnapshot()
+	if err := SaveEndpointCache(e.options.EndpointCacheFile, snapshot); err != nil {
+		e.options.Logger.Warn("endpoint cache dump failed: ", err)
+	}
+}
+
+// collectEndpointSnapshot walks the configured peer list and pulls the live
+// endpoint for each from wg-go state. Only peers that have one (i.e. ever
+// completed a handshake or were just restored) make it into the result.
+// peer state is read under peersMu to ride alongside any concurrent
+// UpdatePeers — wg-go's Peer.Endpoint() itself is safe to call lockless.
+func (e *Endpoint) collectEndpointSnapshot() map[string]CachedPeerEndpoint {
+	e.peersMu.Lock()
+	peers := make([]peerConfig, len(e.peers))
+	copy(peers, e.peers)
+	e.peersMu.Unlock()
+	out := make(map[string]CachedPeerEndpoint, len(peers))
+	now := time.Now()
+	for _, peer := range peers {
+		pkBytes, err := hex.DecodeString(peer.publicKeyHex)
+		if err != nil || len(pkBytes) != 32 {
+			continue
+		}
+		var pk device.NoisePublicKey
+		copy(pk[:], pkBytes)
+		wgPeer := e.device.LookupPeer(pk)
+		if wgPeer == nil {
+			continue
+		}
+		ep := wgPeer.Endpoint()
+		if ep == nil {
+			continue
+		}
+		addrPort, err := netip.ParseAddrPort(ep.DstToString())
+		if err != nil || !addrPort.IsValid() {
+			continue
+		}
+		out[peer.publicKeyHex] = CachedPeerEndpoint{
+			Endpoint: addrPort,
+			LastSeen: now,
+		}
+	}
+	return out
 }

@@ -712,6 +712,118 @@ wait $CLIENT_PID 2>/dev/null
 kill $SERVER_PID 2>/dev/null
 wait $SERVER_PID 2>/dev/null
 nft delete table inet mark_test 2>/dev/null || true
+
+# ── T_RR_20: endpoint cache + force handshake 恢复 ───────────────────────────
+# 验证服务端重启后能立即恢复所有隧道（而不是等 client persistent_keepalive，
+# 默认 25s）。流程：
+#   1. server 启动开 endpoint cache（dump 间隔 1s 方便测试）
+#   2. client phase2 单 tunnel 起来，跑一发 curl 让 server 学到 endpoint
+#   3. 等 ~2s 让 dump 写盘
+#   4. kill -9 server（模拟硬重启，不让优雅 shutdown 跑 final dump）
+#   5. 立即重启 server，同一份 config 同一份 cache 文件
+#   6. 重启后 2s 内 client 再跑一发 curl —— 必须通（说明 force handshake 起作用）
+#   7. 对照：用 client persistent_keepalive 重新算时间，老 client 上 keepalive
+#      间隔是 25s（在 client-phase2.json 里），如果没有 cache 就得等这么久
+info ""
+info "[T_RR_20] 服务端重启 endpoint cache 恢复测试"
+# 用 phase3-cache server，新的 cache 文件路径
+cp /etc/sb/server-phase3-cache.json /etc/sb/server.json
+SERVER_LOG=/tmp/server-phase3-cache.log
+CACHE_FILE=/tmp/wg-endpoint-cache.json
+rm -f $CACHE_FILE
+info "启动 sing-box server (cache_file=$CACHE_FILE, dump=1s)"
+sing-box-nvpn run -c /etc/sb/server.json > $SERVER_LOG 2>&1 &
+SERVER_PID=$!
+sleep 1.5
+if ! kill -0 $SERVER_PID 2>/dev/null; then
+    fail "T_RR_20 server 启动失败"
+    cat $SERVER_LOG
+fi
+
+# Client 用 phase2 单 tunnel，已经放在 /etc/sb/client-phase2.json
+cp /etc/sb/client-phase2.json /etc/sb/client.json
+CLIENT_LOG=/tmp/client-phase3-cache.log
+info "启动 sing-box client (c netns)"
+ip netns exec c sing-box-nvpn run -c /etc/sb/client.json > $CLIENT_LOG 2>&1 &
+CLIENT_PID=$!
+sleep 2.0
+if ! kill -0 $CLIENT_PID 2>/dev/null; then
+    fail "T_RR_20 client 启动失败"
+    cat $CLIENT_LOG
+fi
+
+# 一发 curl 触发握手，server 学到 client endpoint
+info "[T_RR_20a] 初始 curl 让 server 学到 endpoint"
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_20a 初始 curl 通 (HTTP $RESULT)"
+else
+    fail "T_RR_20a 初始 curl 失败 (HTTP $RESULT)，wg tunnel 没起"
+fi
+
+# 等 cache dump 写盘（1s 间隔，等 2.5s 保险）
+sleep 2.5
+
+if [ -f "$CACHE_FILE" ]; then
+    PEERS_IN_CACHE=$(jq '.peers | length' < $CACHE_FILE 2>/dev/null || echo 0)
+    if [ "$PEERS_IN_CACHE" -ge 1 ]; then
+        pass "T_RR_20b cache 文件已写 $CACHE_FILE，含 $PEERS_IN_CACHE peer"
+    else
+        fail "T_RR_20b cache 文件存在但没 peer ($PEERS_IN_CACHE)"
+        cat $CACHE_FILE
+    fi
+else
+    fail "T_RR_20b cache 文件 $CACHE_FILE 不存在"
+    ls -la /tmp/wg-* 2>/dev/null || true
+fi
+
+# 硬杀 server（kill -9 跳过任何 graceful dump 路径，模拟真实 crash）
+info "[T_RR_20c] kill -9 server 模拟硬重启"
+kill -9 $SERVER_PID 2>/dev/null
+wait $SERVER_PID 2>/dev/null
+
+# 立即重启 server
+info "[T_RR_20d] 立即重启 server"
+T_RESTART_START=$(date +%s.%N)
+sing-box-nvpn run -c /etc/sb/server.json > $SERVER_LOG.restart 2>&1 &
+SERVER_PID=$!
+sleep 0.5  # 给 sing-box 起 listener 的时间
+
+# server 起来 + restore 已经跑 + force handshake 已发，等 1s 让 client 收到 + 响应
+sleep 1.0
+
+# 现在跑 curl，必须迅速通
+info "[T_RR_20e] 重启 ~1.5s 后 curl 必须立刻通（不该等 25s keepalive）"
+T_CURL_START=$(date +%s.%N)
+RESULT=$($CURL_PFX -s --max-time 5 -o /dev/null -w "%{http_code}" \
+    -x 127.0.0.1:7890 http://a.test:8080/hello)
+T_CURL_END=$(date +%s.%N)
+CURL_ELAPSED=$(echo "$T_CURL_END - $T_CURL_START" | bc -l 2>/dev/null)
+RESTART_TO_OK=$(echo "$T_CURL_END - $T_RESTART_START" | bc -l 2>/dev/null)
+if [ "$RESULT" = "200" ]; then
+    pass "T_RR_20e curl 通 (HTTP $RESULT), curl 用时 ${CURL_ELAPSED}s，重启到通信恢复 ${RESTART_TO_OK}s"
+else
+    fail "T_RR_20e curl 失败 (HTTP $RESULT), 用时 ${CURL_ELAPSED}s — endpoint cache restore 没生效"
+    info "server log tail:"
+    tail -30 $SERVER_LOG.restart
+    info "client log tail:"
+    tail -20 $CLIENT_LOG
+fi
+
+# 二次确认：server 日志该有 "endpoint cache restore: N peer(s) restored" 行
+if grep -qE 'endpoint cache restore.*peer\(s\) restored' $SERVER_LOG.restart; then
+    pass "T_RR_20f server 日志确认 cache restore 跑过"
+else
+    fail "T_RR_20f server 日志未见 cache restore"
+    grep -iE 'cache|restore|handshake' $SERVER_LOG.restart | tail -10
+fi
+
+info "清理 T_RR_20..."
+kill $CLIENT_PID $SERVER_PID 2>/dev/null
+wait $CLIENT_PID $SERVER_PID 2>/dev/null
+rm -f $CACHE_FILE
+
 kill $CADDY_PID 2>/dev/null
 ip netns del c 2>/dev/null || true
 

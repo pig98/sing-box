@@ -146,14 +146,41 @@ func (w *Endpoint) PrepareConnection(network string, source M.Socksaddr, destina
 	} else {
 		ipVersion = 6
 	}
-	routeDestination, err := w.router.PreMatch(adapter.InboundContext{
+	metadata := adapter.InboundContext{
 		Inbound:     w.Tag(),
 		InboundType: w.Type(),
 		IPVersion:   ipVersion,
 		Network:     network,
 		Source:      source,
 		Destination: destination,
-	}, routeContext, timeout, false)
+	}
+	// Phase 2 per-flow reserved on the ICMP path: NewConnectionEx (TCP) and
+	// NewPacketConnectionEx (UDP) both look the per-packet reserved up in the
+	// cache and populate WireGuardReserved + RoutingMarkOverride on metadata.
+	// PrepareConnection serves the ICMP forwarder and used to skip this lookup
+	// entirely, so direct outbound on the server side saw RoutingMarkOverride=0
+	// and never applied SO_MARK to the ICMP raw socket — Phase 3 form B SNAT
+	// silently fell back to mark=0 (masquerade) for any ICMP through-flow.
+	if network == N.NetworkICMP {
+		proto := uint8(1) // ICMPv4
+		if destination.Addr.Is6() {
+			proto = 58 // ICMPv6
+		}
+		tup := wireguard.FlowTuple{
+			SrcAddr:  source.Addr,
+			DstAddr:  destination.Addr,
+			Protocol: proto,
+			// SrcPort/DstPort stay zero — ICMP has no L4 ports and that is
+			// the key WriteMeta uses to stash the per-flow reserved.
+		}
+		if reserved, ok := w.endpoint.LookupReservedByInnerFlow(tup); ok {
+			metadata.WireGuardReserved = reserved
+			if reserved != ([3]uint8{}) {
+				metadata.RoutingMarkOverride = uint32(reserved[0])<<16 | uint32(reserved[1])<<8 | uint32(reserved[2])
+			}
+		}
+	}
+	routeDestination, err := w.router.PreMatch(metadata, routeContext, timeout, false)
 	if err != nil {
 		switch {
 		case rule.IsBypassed(err):
@@ -300,9 +327,22 @@ func (w *Endpoint) registerFlowReserved(network string, dstAddr netip.Addr, dstP
 	if fc == nil {
 		return
 	}
-	proto := uint8(6) // TCP
-	if network == N.NetworkUDP {
+	// Pick proto consistent with what ParseFlowTuple sees on the wire — wrong
+	// proto would store under a key the lookup never produces. ICMP needs
+	// family-aware selection (1 for v4, 58 for v6) because the cache key
+	// includes Protocol.
+	var proto uint8
+	switch network {
+	case N.NetworkUDP:
 		proto = 17
+	case N.NetworkICMP:
+		if dstAddr.Is6() {
+			proto = 58
+		} else {
+			proto = 1
+		}
+	default:
+		proto = 6 // TCP
 	}
 	var srcAddr netip.Addr
 	if dstAddr.Is6() {
@@ -314,6 +354,11 @@ func (w *Endpoint) registerFlowReserved(network string, dstAddr netip.Addr, dstP
 		// TUN device doesn't have a matching-family inner address; cache key
 		// would be invalid and never hit at ReadMeta time.
 		return
+	}
+	// For ICMP there is no L4 port; ParseFlowTuple emits DstPort=0 for the
+	// same packet, so we must too — otherwise the lookup misses.
+	if proto == 1 || proto == 58 {
+		dstPort = 0
 	}
 	tup := wireguard.FlowTuple{
 		SrcAddr:  srcAddr,
@@ -387,6 +432,14 @@ func (w *Endpoint) PreferredAddress(address netip.Addr) bool {
 func (w *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
+	}
+	// Phase 2 per-flow reserved for ICMP: TCP/UDP register the cache in
+	// DialContext / ListenPacketWithDestination, but ICMP flows bypass those
+	// — gVisor's ICMP forwarder routes through DirectRouteOutbound instead.
+	// Without this hop, ReadMeta on the outgoing ICMP packet would miss the
+	// cache and reserved would stay zero, breaking per-flow SNAT for ping.
+	if metadata.WireGuardReservedOutbound != ([3]uint8{}) && metadata.Destination.Addr.IsValid() {
+		w.registerFlowReserved(metadata.Network, metadata.Destination.Addr, metadata.Destination.Port, metadata.WireGuardReservedOutbound)
 	}
 	return w.endpoint.NewDirectRouteConnection(metadata, routeContext, timeout)
 }

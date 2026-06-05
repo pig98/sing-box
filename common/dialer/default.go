@@ -384,6 +384,34 @@ func (d *DefaultDialer) DialerForICMPDestination(destination netip.Addr) net.Dia
 	}
 }
 
+// ICMPControlForOverride returns a control.Func suitable for ping.ConnectDestination
+// raw socket setup. The base chain is the static Control on the family-matching
+// inner dialer (bind_interface + static routing_mark, if configured). When no
+// static routing_mark was configured and override is non-zero, an additional
+// SO_MARK = override layer is appended — same gating as wrapDialerControl uses
+// for net.Dialer paths.
+//
+// override = 0 (or hasStaticMark = true) → returns the static chain unchanged
+// (may be nil if neither bind_interface nor static routing_mark was set).
+//
+// Called per-ICMP-flow by direct outbound's NewDirectRouteConnection because
+// the raw ICMP socket bypasses net.Dialer entirely and ControlContext therefore
+// cannot do the override automatically the way it does for TCP/UDP.
+func (d *DefaultDialer) ICMPControlForOverride(destination netip.Addr, override uint32) control.Func {
+	staticControl := d.DialerForICMPDestination(destination).Control
+	if d.hasStaticMark || override == 0 {
+		return staticControl
+	}
+	return func(network, address string, conn syscall.RawConn) error {
+		if staticControl != nil {
+			if err := staticControl(network, address, conn); err != nil {
+				return err
+			}
+		}
+		return control.RoutingMark(override)(network, address, conn)
+	}
+}
+
 func (d *DefaultDialer) ListenSerialInterfacePacket(ctx context.Context, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, error) {
 	if strategy == nil {
 		strategy = d.networkStrategy
@@ -462,11 +490,14 @@ func contextRoutingMarkOverride(ctx context.Context) uint32 {
 // as SO_MARK on top.
 //
 // Go's net.Dialer treats ControlContext != nil as authoritative (Control is
-// ignored), so we capture the static Control in a closure and keep it
-// addressable through this wrapper.
+// ignored), so net.Dialer pathways automatically use the override-aware
+// version. We deliberately LEAVE d.Control populated with the static chain
+// — callers that bypass net.Dialer entirely and create a socket directly
+// (notably direct outbound's ICMP raw socket through ping.ConnectDestination)
+// read .Control to apply bind_interface / static routing_mark to that socket.
+// Nulling Control here would silently drop SO_MARK on every ICMP packet.
 func wrapDialerControl(d *net.Dialer, hasStaticMark bool) {
 	staticControl := d.Control
-	d.Control = nil
 	d.ControlContext = func(ctx context.Context, network, address string, conn syscall.RawConn) error {
 		if staticControl != nil {
 			if err := staticControl(network, address, conn); err != nil {

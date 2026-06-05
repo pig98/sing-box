@@ -102,7 +102,14 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
 	ctx := log.ContextWithNewID(h.ctx)
-	destination, err := ping.ConnectDestination(ctx, h.logger, common.MustCast[*dialer.DefaultDialer](h.dialer).DialerForICMPDestination(metadata.Destination.Addr).Control, metadata.Destination.Addr, routeContext, timeout)
+	// Phase 3 ICMP path: the raw ICMP socket inside ping.ConnectDestination
+	// bypasses net.Dialer, so the override that wrapDialerControl injects via
+	// ControlContext never fires here. Build an override-aware control fn for
+	// this destination + per-flow override (RoutingMarkOverride carried on
+	// InboundContext) and pass it to ConnectDestination instead of the raw
+	// static Control. Falls back to the static chain when no override applies.
+	controlFunc := common.MustCast[*dialer.DefaultDialer](h.dialer).ICMPControlForOverride(metadata.Destination.Addr, metadata.RoutingMarkOverride)
+	destination, err := ping.ConnectDestination(ctx, h.logger, controlFunc, metadata.Destination.Addr, routeContext, timeout)
 	if err != nil {
 		return nil, err
 	}

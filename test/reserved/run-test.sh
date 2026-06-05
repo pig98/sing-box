@@ -525,6 +525,7 @@ table inet mark_test {
         meta mark 0x1 counter comment "mark-1"
         meta mark 0x2 counter comment "mark-2"
         meta mark 0x3 counter comment "mark-3"
+        meta mark 0x4 counter comment "mark-4"
     }
 }
 EOF
@@ -634,9 +635,82 @@ else
     fail "T_RR_18 server outbound 落点错（[out]=$OUT_HITS [其他]=$NOT_OUT，期望 ≥3 / 0）"
 fi
 
-info "清理 phase3..."
-kill $CLIENT_PID $SERVER_PID 2>/dev/null
-wait $CLIENT_PID $SERVER_PID 2>/dev/null
+info "清理 phase3 client（保留 server 给 ICMP 测试用）..."
+kill $CLIENT_PID 2>/dev/null
+wait $CLIENT_PID 2>/dev/null
+
+# ── Phase 3 ICMP: ping → per-flow reserved → server SO_MARK → nft mark=4 ────
+# Regression for two coupled bugs that broke ICMP-through-form-B SNAT:
+#   1. protocol/wireguard/endpoint.go::NewDirectRouteConnection 不读
+#      metadata.WireGuardReservedOutbound → per-flow cache 永远 miss → 包带
+#      reserved=0 离开 client。registerFlowReserved 之前在 ICMP 上也错走
+#      proto=6 (TCP) → 即使被调到也存进错误 key。
+#   2. common/dialer/default.go::wrapDialerControl 把 d.Control 设为 nil →
+#      direct outbound NewDirectRouteConnection 拿 .Control 给 ping 原生 raw
+#      socket 用，得到 nil → 服务端 ICMP 永远没 SO_MARK → nft mark=4 不命中。
+#
+# 用户在生产 form B 下 ping 1.2.3.4 SNAT 失败就是这俩。下面 T_RR_19 全链路
+# 验证：client 端给 ICMP 打 reserved=4，服务端期望 nft mark=4 计数器递增。
+info ""
+info "[Phase 3 ICMP] 启动 client (c netns) with TUN inbound for 192.0.2.5/32"
+cp /etc/sb/client-phase3-icmp.json /etc/sb/client.json
+CLIENT_LOG=/tmp/client-phase3-icmp.log
+ip netns exec c sing-box-nvpn run -c /etc/sb/client.json > $CLIENT_LOG 2>&1 &
+CLIENT_PID=$!
+sleep 2.5
+if ! kill -0 $CLIENT_PID 2>/dev/null; then
+    fail "phase3 icmp client 启动失败"
+    cat $CLIENT_LOG
+    # 服务端还在跑，可以继续清理
+fi
+
+# auto_route=false → 我们手动给 192.0.2.5 装一条到 tun-c 的 host route。
+# 这样从 c netns 发出的 ping 才会被路由进 sing-box TUN inbound。
+ip netns exec c ip route add 192.0.2.5/32 dev tun-c 2>/dev/null || \
+    info "WARN: ip route add 失败（tun-c 没起来？继续，T_RR_19 会失败暴露原因）"
+
+# 基线快照
+mark_counts=($(nft_count))
+BASE_M1=${mark_counts[0]:-0}; BASE_M2=${mark_counts[1]:-0}
+BASE_M3=${mark_counts[2]:-0}; BASE_M4=${mark_counts[3]:-0}
+
+info "[T_RR_19] ping 192.0.2.5 → reserved=4 → SO_MARK=0x4 (nft mark=4 应增加)"
+# ping 192.0.2.5 是 TEST-NET-1，永远没人回应；只验证服务端 raw socket 出包带 mark
+# -c 3 -W 1 跑 3 包 1s timeout；忽略 exit code（target 无人 reply 必然非零）
+ip netns exec c ping -c 3 -W 1 192.0.2.5 > /dev/null 2>&1 || true
+sleep 1.0
+
+mark_counts=($(nft_count))
+DM1=$((${mark_counts[0]:-0} - BASE_M1))
+DM2=$((${mark_counts[1]:-0} - BASE_M2))
+DM3=$((${mark_counts[2]:-0} - BASE_M3))
+DM4=$((${mark_counts[3]:-0} - BASE_M4))
+if [ "$DM4" -ge 1 ] && [ "$DM1" = "0" ] && [ "$DM2" = "0" ] && [ "$DM3" = "0" ]; then
+    pass "T_RR_19a nft ΔM4=$DM4 (ICMP per-flow reserved → server SO_MARK 端到端)"
+else
+    fail "T_RR_19a nft 计数错 (ΔM1=$DM1 ΔM2=$DM2 ΔM3=$DM3 ΔM4=$DM4，期望 ΔM4≥1 其他 0)"
+    info "client log (tail 30):"
+    tail -30 $CLIENT_LOG
+    info "server log (tail 30):"
+    tail -30 $SERVER_LOG
+fi
+
+# 二次确认：服务端日志该有 ICMP outbound 落点跟 metadata.WireGuardReservedOutbound 处理
+# 服务端 form B 配置只有 1 个 outbound "out"。ICMP 走 NewDirectRouteConnection
+# 直连，sing-box 会 log "linked icmp connection from ... to 192.0.2.5"
+if grep -qE 'linked icmp|outbound.*direct.*\[out\].*192\.0\.2\.5' $SERVER_LOG; then
+    pass "T_RR_19b server 日志确认 ICMP 走 direct outbound[out]"
+else
+    fail "T_RR_19b server 日志未见 ICMP outbound 命中"
+    info "server log grep icmp/out/192.0.2.5:"
+    grep -E 'icmp|outbound|192\.0\.2\.5' $SERVER_LOG | tail -20
+fi
+
+info "清理 phase3 icmp..."
+kill $CLIENT_PID 2>/dev/null
+wait $CLIENT_PID 2>/dev/null
+kill $SERVER_PID 2>/dev/null
+wait $SERVER_PID 2>/dev/null
 nft delete table inet mark_test 2>/dev/null || true
 kill $CADDY_PID 2>/dev/null
 ip netns del c 2>/dev/null || true

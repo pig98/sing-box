@@ -63,6 +63,7 @@ docker run --rm -e MODE=both sb-hotreload-race
 | **T23/T23b** | **WG peer 加 persistent_keepalive_interval**（v15→v16）→ UpdatePeers 快路径 |
 | **T24/T24b** | **WG peer allowed_ips union 扩大**（v16→v17 加新网段）→ in-place UpdatePeers via Device.UpdateRouteAddress（不再 fallback recreate） |
 | **T25/T25b** | **WG 多 peer 改 peer2 endpoint 地址**（v17→v18）→ UpdatePeers 快路径 |
+| **T25c** | **快速 union 振荡**：v18→v16→v18 1 秒内连续两次 SIGHUP，模拟生产 disconnect-reconnect 场景（gen=N peers=1 → gen=N+1 peers=0 → gen=N+2 peers=1）→ PID 不变 + 0 fallback recreate + 2 次 UpdatePeers 快路径 |
 | **T26/T26b/T26c/T26d/T26e** | **添加第二个 WG endpoint**（v18→v19 加 wg-B）→ endpoint hot-add，**wg-A 长连接不断 + 新 wg-B 真打通** |
 | **T27/T27b/T27d** | **删除 wg-B**（v19→v18）→ endpoint hot-remove，**wg-A 长连接不断** |
 | **T28/T28b/T28c** | **修改 WG 非 peers 字段（mtu）**（v18→v20）→ 直接 Endpoint.Create 全量替换 |

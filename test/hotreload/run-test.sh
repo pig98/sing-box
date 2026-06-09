@@ -639,6 +639,52 @@ else
     fail "T25b UpdatePeers 没触发"
 fi
 
+# ── T25c: 快速 peer add/remove 振荡（v18→v16→v18，模拟生产 1→0→1 场景）─
+#
+# 触发动机：2026-06 prod 日志 disconnect-reconnect 3 秒内出现两次 SIGHUP
+#   gen=48 peers=0 → gen=49 peers=1
+# 旧版本两次都走 fallback recreate，第二次 UDP rebind 撞 EADDRINUSE 把 endpoint 弄废.
+# 现在 in-place 走 UpdateRouteAddress, 既不重启 endpoint 也不重 bind，连续多次
+# union 变化都应该被吸收掉.
+#
+# 用 v18→v16 (drop peer2, union shrink 2→1) → v16→v18 (add peer2 back at port
+# 51823, union grow 1→2) 在 1 秒内连续两次 SIGHUP. 校验:
+#   1. PID 不变（全程没 stop-restart）
+#   2. fallback recreate 计数不增（彻底走 in-place 路径）
+#   3. peers updated 计数 +2（两次都走 UpdatePeers 快路径）
+
+info "[T25c] 快速 union 振荡：v18→v16→v18 在 1 秒内（模拟生产 disconnect-reconnect）"
+PRE_T25C_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
+PRE_T25C_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+PRE_T25C_PID=$POST_T25_PID
+
+cp /etc/sb/v16.json $ACTIVE_CFG
+kill -HUP $PRE_T25C_PID
+sleep 0.5
+cp /etc/sb/v18.json $ACTIVE_CFG
+kill -HUP $PRE_T25C_PID
+sleep 2
+
+POST_T25C_PID=$(pgrep -f "sing-box-nvpn run" | head -1)
+if [ "$PRE_T25C_PID" = "$POST_T25C_PID" ] && kill -0 $POST_T25C_PID 2>/dev/null; then
+    pass "T25c 振荡两次后 PID=$POST_T25C_PID 不变"
+else
+    fail "T25c PID 变了（PRE=$PRE_T25C_PID, POST=$POST_T25C_PID）—— stop-restart 了，bug 还在"
+fi
+POST_T25C_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
+POST_T25C_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+if [ "$POST_T25C_RECREATE" -eq "$PRE_T25C_RECREATE" ]; then
+    pass "T25c-b 快速 union 振荡未触发 fallback recreate（计数 $PRE_T25C_RECREATE 不变）"
+else
+    fail "T25c-b 振荡触发了 fallback recreate（$PRE_T25C_RECREATE → $POST_T25C_RECREATE）—— EADDRINUSE 风险"
+fi
+RELOAD_DELTA=$((POST_T25C_RELOAD - PRE_T25C_RELOAD))
+if [ "$RELOAD_DELTA" -ge 2 ]; then
+    pass "T25c-c 两次 UpdatePeers 都走快路径（updated +$RELOAD_DELTA）"
+else
+    fail "T25c-c 快路径触发次数不够（updated +$RELOAD_DELTA, 期望 ≥ 2）"
+fi
+
 # ── T26: 添加第二个 wg endpoint (wg-B) → endpoint hot-add ─────────────
 #
 # 数据面：在 v18 状态下先起一个长连接走 wg-A，跨过 v18→v19→v18（T26+T27）reload

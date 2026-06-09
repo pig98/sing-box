@@ -589,10 +589,19 @@ else
     grep -i "wg\|wireguard\|UpdatePeers" $SB_LOG | tail -5
 fi
 
-# ── T24: 添加第二个 peer，allowed_ips 集合变化 → fallback recreate ───────
+# ── T24: 添加第二个 peer，allowed_ips 集合变化 → UpdatePeers in-place ──
+#
+# 历史：旧版 endpoint.UpdatePeers 见到 allowed_ips union 变化直接 reject，
+# 上游 cmd_run.go 退回 endpoint recreate。recreate 的 UDP rebind 在快速
+# add/remove peer 时撞 "bind: address already in use" 把 endpoint 弄废。
+# 现在改成 in-place 调 Device.UpdateRouteAddress 更新 TUN routes，UpdatePeers
+# 走 delta IpcSet 全程不重启 endpoint。T24/T24b 保留同 ID 但 PASS 条件翻转：
+# 之前是 "看到 fallback recreate"，现在是 "看不到 fallback recreate 且看到
+# UpdatePeers 快路径生效"。
 
-info "[T24] 切到 v17（wg-A 加第二个 peer + allowed_ips 集合变化）：fallback recreate"
+info "[T24] 切到 v17（wg-A 加第二个 peer + allowed_ips 集合变化）：in-place UpdatePeers"
 PRE_T24_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
+PRE_T24_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
 cp /etc/sb/v17.json $ACTIVE_CFG
 kill -HUP $POST_T23_PID
 sleep 2
@@ -603,10 +612,11 @@ else
     fail "T24 PID 变了（PRE=$POST_T23_PID, POST=$POST_T24_PID）"
 fi
 POST_T24_RECREATE=$(grep "UpdatePeers failed, falling back to full recreate" $SB_LOG | wc -l)
-if [ "$POST_T24_RECREATE" -gt "$PRE_T24_RECREATE" ]; then
-    pass "T24b 日志含 'UpdatePeers failed, falling back to full recreate'（allowed_ips union 变 → 整体 recreate）"
+POST_T24_RELOAD=$(grep "peers updated without tunnel restart" $SB_LOG | wc -l)
+if [ "$POST_T24_RECREATE" -eq "$PRE_T24_RECREATE" ] && [ "$POST_T24_RELOAD" -gt "$PRE_T24_RELOAD" ]; then
+    pass "T24b allowed_ips union 变 → in-place UpdatePeers 成功（recreate $PRE_T24_RECREATE→$POST_T24_RECREATE 不变，updated $PRE_T24_RELOAD→$POST_T24_RELOAD +1）"
 else
-    fail "T24b 没看到 fallback recreate 日志"
+    fail "T24b in-place UpdatePeers 没生效（recreate $PRE_T24_RECREATE→$POST_T24_RECREATE，updated $PRE_T24_RELOAD→$POST_T24_RELOAD）"
 fi
 
 # ── T25: 修改第二个 peer 的 endpoint，allowed_ips 不变 → UpdatePeers ───
@@ -635,7 +645,7 @@ fi
 # 不断；同时 v19 状态下 curl 走 wg-B 真打通。这是用户在 PR 里要求的核心场景：
 #   "老 peer 的流量不断、新 peer 可用"
 
-# T25 之后 wg-A 已经稳了（T24 fallback recreate 完成、handshake 已重建）
+# T25 之后 wg-A 已经稳了（T24 in-place UpdatePeers 完成、handshake 复用同 key）
 # 启动 wg-A 长连接 bigfile 下载（限速 50KB/s ≈ 200s）—— 它要跨越 T26/T27 两次 reload
 info "[T26 setup] 起 wg-A 长连接 curl（走 wg-A → server-A:/bigfile，限速 50K）"
 WG_LONGCONN_OUT=/tmp/wg-longconn.out

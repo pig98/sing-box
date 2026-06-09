@@ -248,6 +248,22 @@ func (w *stackDevice) SetFlowCache(c *PerFlowReservedCache) {
 	w.flowCache = c
 }
 
+// UpdateRouteAddress 在 stackDevice 上是 no-op.
+//
+// 设计原因：gVisor stack 在 newStackDevice 里就用 catch-all route 配置好了
+// (header.IPv4EmptySubnet / IPv6EmptySubnet → DefaultNIC, 见 sing-tun.
+// NewGVisorStackWithOptions). 所有包都走默认 NIC，**没有按 prefix 拆的路由
+// 表需要 update**. allowed_ips 实际的源/目的过滤发生在更上层的 wireguard-go
+// IpcSet (peer 配置)，跟 UpdatePeers 的 delta IpcSet 同一条路径，不需要这边
+// 配合.
+//
+// 留这个方法只是为了满足 Device interface —— 让 systemDevice 的实现路径
+// (kernel TUN) 跟 stackDevice 的 (userspace netstack) 用同一个 UpdatePeers
+// 逻辑流，不要写两套 hot-reload code.
+func (w *stackDevice) UpdateRouteAddress(newAllowedAddress []netip.Prefix) error {
+	return nil
+}
+
 // ReadMeta is the MetaAwareDevice counterpart of Read. On the client side
 // the outbound side of the stack writes inner packets that came in from
 // sing-box's upper layers; we parse the packet's 5-tuple and look up the

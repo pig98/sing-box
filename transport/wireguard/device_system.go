@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -85,6 +86,50 @@ func (w *systemDevice) SetDevice(device *device.Device) {
 // Per-flow reserved routing is only supported in the gVisor stackDevice path
 // for now.
 func (w *systemDevice) SetFlowCache(c *PerFlowReservedCache) {
+}
+
+// UpdateRouteAddress 在 wireguard tunnel 不重启的前提下把 TUN 接口绑的
+// kernel route table 换成 newAllowedAddress 对应的集合.
+//
+// 实现：转发给 sing-tun 的 Tun.UpdateRouteOptions —— 内部走 unset-all 后
+// set-all 模式（Linux netlink、macOS PF_ROUTE、Windows winipcfg）. 接受
+// 中间微秒级"无路由"窗口（WG 协议自带重传，业务无感）.
+//
+// 调用方：transport/wireguard.Endpoint.UpdatePeers 在 allowed_ips union 变
+// 化时调，避免 fallback recreate 整个 endpoint（旧路径会撞 UDP bind: address
+// already in use）.
+func (w *systemDevice) UpdateRouteAddress(newAllowedAddress []netip.Prefix) error {
+	if w.device == nil {
+		return E.New("systemDevice: tun not started")
+	}
+	newOpts := tun.Options{
+		Name: w.options.Name,
+		Inet4Address: common.Filter(w.options.Address, func(it netip.Prefix) bool {
+			return it.Addr().Is4()
+		}),
+		Inet6Address: common.Filter(w.options.Address, func(it netip.Prefix) bool {
+			return it.Addr().Is6()
+		}),
+		MTU:            w.options.MTU,
+		GSO:            true,
+		InterfaceScope: true,
+		Inet4RouteAddress: common.Filter(newAllowedAddress, func(it netip.Prefix) bool {
+			return it.Addr().Is4()
+		}),
+		Inet6RouteAddress: common.Filter(newAllowedAddress, func(it netip.Prefix) bool {
+			return it.Addr().Is6()
+		}),
+	}
+	// macOS 跟 Start() 那里 tunOptions 保持一致：自动路由
+	if runtime.GOOS == "darwin" {
+		newOpts.AutoRoute = true
+	}
+	if err := w.device.UpdateRouteOptions(newOpts); err != nil {
+		return E.Cause(err, "systemDevice: tun UpdateRouteOptions")
+	}
+	// 同步本地缓存的 AllowedAddress，给后续读它的代码看到一致视图
+	w.options.AllowedAddress = newAllowedAddress
+	return nil
 }
 
 func (w *systemDevice) Start() error {

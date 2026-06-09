@@ -61,7 +61,7 @@ docker run --rm -e MODE=both sb-hotreload-race
 | **T19/T19b/T19c** | **inbound hot-remove**（v13→v12 删 :7891）：PID 不变 + 长连接（走 :7890）保活 + :7891 已关闭 |
 | **T22/T22b/T22d** | **WG endpoint hot-add**（v12→v15 加 wg-A）→ PID 不变 + clash-api 见 wg-A + **数据面真握手成功**（curl → wg-A → server-A 200） |
 | **T23/T23b** | **WG peer 加 persistent_keepalive_interval**（v15→v16）→ UpdatePeers 快路径 |
-| **T24/T24b** | **WG peer allowed_ips union 扩大**（v16→v17 加新网段）→ UpdatePeers 失败 → fallback recreate |
+| **T24/T24b** | **WG peer allowed_ips union 扩大**（v16→v17 加新网段）→ in-place UpdatePeers via Device.UpdateRouteAddress（不再 fallback recreate） |
 | **T25/T25b** | **WG 多 peer 改 peer2 endpoint 地址**（v17→v18）→ UpdatePeers 快路径 |
 | **T26/T26b/T26c/T26d/T26e** | **添加第二个 WG endpoint**（v18→v19 加 wg-B）→ endpoint hot-add，**wg-A 长连接不断 + 新 wg-B 真打通** |
 | **T27/T27b/T27d** | **删除 wg-B**（v19→v18）→ endpoint hot-remove，**wg-A 长连接不断** |
@@ -137,7 +137,7 @@ docker run --rm -e MODE=both sb-hotreload-race
 | `configs/v13.json` | v12 + mixed-in-secondary inbound on :7891（T18 inbound hot-add） |
 | `configs/v15.json` | v12 + wg-A endpoint（peer 指 wg-test-server :51821）+ route rule 10.10.0.0/24→wg-A（T22d 数据面） |
 | `configs/v16.json` | v15 但 wg-A peer 加 `persistent_keepalive_interval=25`（T23 UpdatePeers 快路径，端口不变保数据面） |
-| `configs/v17.json` | v16 加第二个 peer + allowed_ips union 扩大（T24 fallback recreate） |
+| `configs/v17.json` | v16 加第二个 peer + allowed_ips union 扩大（T24 in-place UpdatePeers + Device.UpdateRouteAddress） |
 | `configs/v18.json` | v17 但 peer2 端口换（T25 UpdatePeers） |
 | `configs/v19.json` | v18 + wg-B endpoint（peer 指 wg-test-server :51830）+ route rule 10.20.0.0/24→wg-B（T26 endpoint hot-add） |
 | `configs/v20.json` | v18 + wg-A mtu=1380（T28 非 peers 字段变 → 全量替换） |

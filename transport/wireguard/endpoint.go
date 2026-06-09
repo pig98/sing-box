@@ -465,10 +465,14 @@ func buildPeerConfigs(rawPeers []PeerOptions) ([]peerConfig, []netip.Prefix, err
 // 旧 peer 全部卸下、新 peer 全部装上，public_key 不变的 peer 由 wireguard-go
 // device 内部按 key 匹配复用握手状态，所以"同 key 改 endpoint"不会触发 rehandshake）。
 //
-// 强制约束：新 peers 的 allowed_ip 并集必须跟旧的完全相同。tun device 的
-// allowed_addresses 是 Start 时固定的，运行期改不动；如果新增了一段 prefix，
-// 走这段的 destination 不会被路由进 tunnel → 流量丢。所以 union 不等就 reject。
-// 调用方据此 fallback 整个 endpoint recreate。
+// allowed_ips union 变化（add/remove peer 几乎一定触发）：调
+// Device.UpdateRouteAddress 把对应路由（systemDevice: kernel TUN routes;
+// stackDevice: no-op）同步过去。失败时返回 error，上游 (cmd_run.go 的
+// reloadEndpoint) 仍然会 fallback 到 endpoint recreate 兜底。
+//
+// 旧版本（pre-2026-06）这里直接 reject，会触发 fallback recreate；recreate
+// 的 UDP rebind 在 close-then-bind 太快时撞 "bind: address already in use"，
+// 把 endpoint 弄废。现在 in-place 走通就不会经过那条路径。
 //
 // 调用前提：device 必须已经 Start 过（e.device != nil）。
 //
@@ -489,10 +493,23 @@ func (e *Endpoint) UpdatePeers(newRawPeers []PeerOptions) error {
 		return E.Cause(err, "build new peer configs")
 	}
 
-	// 检查 allowed_address 集合相同
+	// allowed_ips union 变了 → 调 Device.UpdateRouteAddress 把对应的路由
+	// （systemDevice: kernel TUN routes; stackDevice: no-op）换到新集合.
+	//
+	// 跟旧版的关键差别：旧版直接 return error 让上游 fallback 整个 endpoint
+	// recreate. recreate 会重 bind UDP 端口，跟老 socket 抢同一个端口时撞
+	// "bind: address already in use" 把 endpoint 弄废. add/remove peer 几
+	// 乎一定会改 union（peer 的 allowed_ips 不同），那条路径太脆弱.
+	//
+	// 新版：调 UpdateRouteAddress (内部走 sing-tun.UpdateRouteOptions 的
+	// unset-all + set-all 模式). 中间有微秒级"无路由"窗口，但 WG 协议本身
+	// 有重传，业务流量看不到. UpdateRouteAddress 失败时返回 error，上游
+	// 仍然能 fallback recreate 兜底（保留 graceful degrade）.
 	if !prefixSliceEqualSet(newAllowedAddress, e.allowedAddress) {
-		return E.New("wireguard allowed_ips union changed (old=", len(e.allowedAddress),
-			" new=", len(newAllowedAddress), "); cannot update peers in place")
+		if err := e.tunDevice.UpdateRouteAddress(newAllowedAddress); err != nil {
+			return E.Cause(err, "update tun routes for new allowed_ips union")
+		}
+		e.allowedAddress = newAllowedAddress
 	}
 
 	// 解析域名 endpoint

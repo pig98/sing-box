@@ -109,7 +109,7 @@ fi
 # ── T3: 日志确认 hotreload ─────────────────────────────────────────────────
 
 if grep -q "hotreload" $SB_LOG; then
-    pass "T3 日志含 [hotreload] 标记"
+    pass "T3 日志含 hotreload 标记"
     grep "hotreload" $SB_LOG | sed 's/^/      /'
 else
     fail "T3 日志无 hotreload 标记 — SIGHUP 可能没触发新代码"

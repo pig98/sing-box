@@ -12,15 +12,19 @@
 ### 功能测试（61 用例）
 
 ```bash
-# 在 dep/sing-box 目录下
-docker build -f test/hotreload/Dockerfile -t sb-hotreload-test .
+# 构建上下文是 dep/（不是 dep/sing-box）：go.mod 有
+# `replace github.com/sagernet/wireguard-go => ../wireguard-go`，
+# 上下文扎在 sing-box/ 里够不到那个目录。
+cd dep
+docker build -f sing-box/test/hotreload/Dockerfile -t sb-hotreload-test .
 docker run --rm sb-hotreload-test
 ```
 
 ### 压力 + race 测试（发版前必跑）
 
 ```bash
-docker build -f test/hotreload/Dockerfile.race -t sb-hotreload-race .
+cd dep   # 同上，上下文是 dep/
+docker build -f sing-box/test/hotreload/Dockerfile.race -t sb-hotreload-race .
 
 # 仅压测
 docker run --rm -e MODE=stress sb-hotreload-race

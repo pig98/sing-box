@@ -5,9 +5,15 @@
 FROM golang:1.25-alpine AS build
 RUN apk add --no-cache git gcc musl-dev
 WORKDIR /src
-COPY go.mod go.sum ./
+
+# 构建上下文是 dep/（不是 dep/sing-box）——sing-box 的 go.mod 有
+# `replace github.com/sagernet/wireguard-go => ../wireguard-go`，上下文扎在
+# sing-box/ 里永远够不到那个目录。跟同目录的 Dockerfile 保持一致。
+COPY wireguard-go /wireguard-go
+
+COPY sing-box/go.mod sing-box/go.sum ./
 RUN go mod download
-COPY . .
+COPY sing-box/ ./
 RUN CGO_ENABLED=1 go build \
     -race \
     -tags "with_clash_api,with_wireguard,with_quic,with_utls,with_acme,with_gvisor" \
@@ -24,31 +30,31 @@ FROM alpine:3.19
 RUN apk add --no-cache bash curl caddy coreutils
 COPY --from=build /usr/local/bin/sing-box-nvpn /usr/local/bin/sing-box-nvpn
 COPY --from=build /usr/local/bin/wg-test-server /usr/local/bin/wg-test-server
-COPY test/hotreload/configs/v1.json /etc/sb/v1.json
-COPY test/hotreload/configs/v2.json /etc/sb/v2.json
-COPY test/hotreload/configs/v3.json /etc/sb/v3.json
-COPY test/hotreload/configs/v4.json /etc/sb/v4.json
-COPY test/hotreload/configs/v5.json /etc/sb/v5.json
-COPY test/hotreload/configs/v6.json /etc/sb/v6.json
-COPY test/hotreload/configs/v7.json /etc/sb/v7.json
-COPY test/hotreload/configs/v8.json /etc/sb/v8.json
-COPY test/hotreload/configs/v9.json /etc/sb/v9.json
-COPY test/hotreload/configs/v10.json /etc/sb/v10.json
-COPY test/hotreload/configs/v11.json /etc/sb/v11.json
-COPY test/hotreload/configs/v12.json /etc/sb/v12.json
-COPY test/hotreload/configs/v13.json /etc/sb/v13.json
-COPY test/hotreload/configs/v14.json /etc/sb/v14.json
-COPY test/hotreload/configs/v15.json /etc/sb/v15.json
-COPY test/hotreload/configs/v16.json /etc/sb/v16.json
-COPY test/hotreload/configs/v17.json /etc/sb/v17.json
-COPY test/hotreload/configs/v18.json /etc/sb/v18.json
-COPY test/hotreload/configs/v19.json /etc/sb/v19.json
-COPY test/hotreload/configs/v20.json /etc/sb/v20.json
-COPY test/hotreload/configs/v21.json /etc/sb/v21.json
-COPY test/hotreload/Caddyfile /etc/Caddyfile
-COPY test/hotreload/run-test.sh /usr/local/bin/run-test.sh
-COPY test/hotreload/run-stress.sh /usr/local/bin/run-stress.sh
-COPY test/hotreload/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY sing-box/test/hotreload/configs/v1.json /etc/sb/v1.json
+COPY sing-box/test/hotreload/configs/v2.json /etc/sb/v2.json
+COPY sing-box/test/hotreload/configs/v3.json /etc/sb/v3.json
+COPY sing-box/test/hotreload/configs/v4.json /etc/sb/v4.json
+COPY sing-box/test/hotreload/configs/v5.json /etc/sb/v5.json
+COPY sing-box/test/hotreload/configs/v6.json /etc/sb/v6.json
+COPY sing-box/test/hotreload/configs/v7.json /etc/sb/v7.json
+COPY sing-box/test/hotreload/configs/v8.json /etc/sb/v8.json
+COPY sing-box/test/hotreload/configs/v9.json /etc/sb/v9.json
+COPY sing-box/test/hotreload/configs/v10.json /etc/sb/v10.json
+COPY sing-box/test/hotreload/configs/v11.json /etc/sb/v11.json
+COPY sing-box/test/hotreload/configs/v12.json /etc/sb/v12.json
+COPY sing-box/test/hotreload/configs/v13.json /etc/sb/v13.json
+COPY sing-box/test/hotreload/configs/v14.json /etc/sb/v14.json
+COPY sing-box/test/hotreload/configs/v15.json /etc/sb/v15.json
+COPY sing-box/test/hotreload/configs/v16.json /etc/sb/v16.json
+COPY sing-box/test/hotreload/configs/v17.json /etc/sb/v17.json
+COPY sing-box/test/hotreload/configs/v18.json /etc/sb/v18.json
+COPY sing-box/test/hotreload/configs/v19.json /etc/sb/v19.json
+COPY sing-box/test/hotreload/configs/v20.json /etc/sb/v20.json
+COPY sing-box/test/hotreload/configs/v21.json /etc/sb/v21.json
+COPY sing-box/test/hotreload/Caddyfile /etc/Caddyfile
+COPY sing-box/test/hotreload/run-test.sh /usr/local/bin/run-test.sh
+COPY sing-box/test/hotreload/run-stress.sh /usr/local/bin/run-stress.sh
+COPY sing-box/test/hotreload/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/run-test.sh /usr/local/bin/run-stress.sh /usr/local/bin/entrypoint.sh
 RUN mkdir -p /srv
 # race detector 输出到 stderr；让 sing-box log 自动包含
